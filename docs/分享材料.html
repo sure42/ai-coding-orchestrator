@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI Coding Orchestrator — 分享材料</title>
+<style>
+  :root{
+    --brand:#4338ca; --brand2:#7c3aed; --accent:#059669;
+    --ink:#0f172a; --muted:#64748b; --line:#e2e8f0;
+    --bg:#f8fafc; --card:#ffffff; --hero-grad:linear-gradient(135deg,#4338ca 0%,#7c3aed 55%,#db2777 100%);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    color:var(--ink); background:var(--bg); line-height:1.75; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1000px;margin:0 auto;padding:0 28px}
+  section{padding:72px 0 56px;border-bottom:1px solid var(--line)}
+  section:last-of-type{border-bottom:none}
+
+  /* ===== Hero ===== */
+  .hero{background:var(--hero-grad);color:#fff;padding:88px 0 76px;border-radius:0 0 32px 32px}
+  .hero .kicker{font-size:14px;letter-spacing:.18em;opacity:.85;margin-bottom:18px}
+  .hero h1{font-size:clamp(34px,5vw,54px);line-height:1.15;font-weight:800;margin-bottom:18px}
+  .hero p.lead{font-size:clamp(16px,2.2vw,20px);opacity:.95;max-width:720px}
+  .badges{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
+  .badge{background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.35);padding:8px 18px;border-radius:999px;font-size:14px;font-weight:600;backdrop-filter:blur(4px)}
+
+  /* ===== Section head ===== */
+  .sec-head{margin-bottom:30px}
+  .sec-tag{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.12em;color:var(--brand);background:#eef2ff;border:1px solid #c7d2fe;border-radius:999px;padding:3px 12px;margin-bottom:12px}
+  h2{font-size:clamp(24px,3.4vw,34px);font-weight:800;line-height:1.3}
+  h3{font-size:18px;font-weight:700;margin-bottom:8px}
+  .sec-sub{color:var(--muted);font-size:16px;margin-top:10px;max-width:780px}
+
+  /* ===== Cards ===== */
+  .grid{display:grid;gap:20px}
+  .grid-2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+  .grid-3{grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:26px;box-shadow:0 1px 3px rgba(15,23,42,.06)}
+  .card .num{width:38px;height:38px;border-radius:10px;background:#eef2ff;color:var(--brand);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:17px;margin-bottom:14px}
+  .card h3{font-size:17px}
+  .card p{color:#475569;font-size:14.5px}
+  .card b{color:var(--ink)}
+  .xp .card .from{margin-top:10px;font-size:13.5px;color:#64748b;padding-left:12px;border-left:3px solid #fbbf24}
+  .xp .card .land{margin-top:8px;font-size:13.5px;color:#475569;padding-left:12px;border-left:3px solid #34d399}
+  .xp .card .land b,.xp .card .from b{color:var(--ink)}
+
+  /* ===== Pain ===== */
+  .pain .card{border-left:4px solid #f97316}
+  .pain .card h3::before{content:"⚠ ";color:#f97316}
+
+  /* ===== Flow ===== */
+  .flow{display:flex;flex-wrap:wrap;gap:10px;align-items:stretch;justify-content:center;margin:26px 0 8px}
+  .flow-node{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 18px;min-width:132px;text-align:center;font-size:14px;font-weight:600}
+  .flow-node .step{display:block;font-size:11px;color:var(--muted);font-weight:600;letter-spacing:.08em;margin-bottom:4px}
+  .flow-node.check{background:#ecfdf5;border-color:#a7f3d0}
+  .flow-node.check .step{color:var(--accent)}
+  .flow-arrow{align-self:center;color:#94a3b8;font-size:20px;font-weight:700}
+  .flow-note{text-align:center;color:var(--muted);font-size:13px;margin-top:14px}
+  .legend{display:flex;gap:20px;justify-content:center;font-size:13px;color:var(--muted);margin-top:12px;flex-wrap:wrap}
+  .legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+
+  /* ===== Concepts ===== */
+  .concept{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+  @media(max-width:720px){.concept{grid-template-columns:1fr}}
+  .concept-box{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:30px}
+  .concept-box h3{font-size:22px;margin-bottom:6px}
+  .concept-box .en{font-size:13px;color:var(--muted);letter-spacing:.1em;margin-bottom:16px}
+  .concept-box ul{list-style:none}
+  .concept-box li{padding:8px 0 8px 26px;position:relative;color:#475569;font-size:15px;border-bottom:1px dashed var(--line)}
+  .concept-box li:last-child{border-bottom:none}
+  .concept-box li::before{content:"";position:absolute;left:2px;top:16px;width:8px;height:8px;border-radius:50%}
+  .stake li::before{background:var(--brand)}
+  .check li::before{background:var(--accent)}
+  .concept-box code{background:#f1f5f9;border:1px solid var(--line);border-radius:5px;padding:1px 7px;font-size:13px}
+
+  /* ===== Roles ===== */
+  .roles .card{text-align:left}
+  .role-icon{width:42px;height:42px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:20px;margin-bottom:12px;color:#fff}
+  .perm{display:inline-block;font-size:11px;font-weight:700;border-radius:999px;padding:2px 10px;margin-top:8px}
+  .perm.none{background:#f1f5f9;color:#64748b}
+  .perm.write{background:#fef3c7;color:#b45309}
+  .perm.read{background:#e0e7ff;color:#4338ca}
+
+  /* ===== Value ===== */
+  .value{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px}
+  .value-item{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px;text-align:center}
+  .value-item .big{font-size:34px;margin-bottom:10px}
+  .value-item h3{font-size:16px}
+  .value-item p{font-size:13.5px;color:#475569;margin-top:6px}
+
+  /* ===== Quote ===== */
+  .quote{margin:40px 0;padding:28px 32px;background:#eef2ff;border:1px solid #c7d2fe;border-radius:18px;font-size:clamp(18px,2.6vw,24px);font-weight:700;line-height:1.6}
+  .quote small{display:block;margin-top:12px;font-size:14px;color:var(--muted);font-weight:400}
+
+  /* ===== Demo ===== */
+  .demo ol{margin:18px 0 0 20px;color:#475569;font-size:15px}
+  .demo li{margin-bottom:10px}
+  .demo b{color:var(--ink)}
+
+  /* ===== Roadmap ===== */
+  .roadmap{display:flex;flex-direction:column;gap:14px}
+  .road-item{display:flex;gap:16px;align-items:flex-start;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 22px}
+  .road-item .dot{width:12px;height:12px;border-radius:50%;background:var(--brand2);margin-top:8px;flex-shrink:0}
+  .road-item p{color:#475569;font-size:14.5px}
+
+  /* ===== Footer ===== */
+  footer{padding:40px 0 60px;color:var(--muted);font-size:13px;text-align:center}
+  footer .mini-flow{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;font-size:13px;color:var(--brand);margin-bottom:14px}
+  footer .mini-flow span{background:#eef2ff;border:1px solid #c7d2fe;border-radius:999px;padding:4px 14px}
+
+  @media print{
+    .hero{border-radius:0}
+    section{break-inside:avoid}
+    body{background:#fff}
+  }
+  @media(max-width:600px){
+    .flow-arrow{transform:rotate(90deg)}
+    .flow-node{min-width:100%}
+  }
+</style>
+</head>
+<body>
+
+<!-- ============ HERO ============ -->
+<header class="hero">
+  <div class="wrap">
+    <div class="kicker">AI CODING ORCHESTRATOR · 分享材料</div>
+    <h1>把「AI 写代码」<br>变成可管理、可复制的团队流程</h1>
+    <p class="lead">这是我在真实业务上用 AI 写代码、踩坑、总结，最后做出来的东西。这条分享不讲代码——讲的是我总结的几条经验，以及它们怎么变成了一个可用的工具。</p>
+    <div class="badges">
+      <span class="badge">流程标准化</span>
+      <span class="badge">产出可追溯</span>
+      <span class="badge">人机协作可控</span>
+    </div>
+  </div>
+</header>
+
+<!-- ============ WHY ============ -->
+<section class="pain">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">背景</span>
+      <h2>好流程已经有了，卡在「靠人肉执行」</h2>
+      <p class="sec-sub">团队在真实业务上已经用 AI 写代码，并沉淀出一套「AI Coding 标准化流程」，核心就四条：<B>人做决策、AI 做穷举；验证前移；换角色对抗；门禁硬约束</B>。这套流程在真实项目里跑出了效果，但问题也随之而来——它靠人肉执行。</p>
+    </div>
+    <div class="grid grid-3">
+      <div class="card"><div class="num">1</div><h3>流程靠人记住、复制粘贴</h3><p>澄清要贴模板、实现要贴模板、验收要贴模板……<B>换个同事就换个做法</B>，流程很快走样，团队没法规模复制。</p></div>
+      <div class="card"><div class="num">2</div><h3>多角色靠人手动调度</h3><p>验收、Review 要人手动开新会话、把 AC 和代码路径粘进去、再手动合并意见——<B>大量重复劳动，产出还散落各处</B>。</p></div>
+      <div class="card"><div class="num">3</div><h3>卡点靠人自觉</h3><p>「先确认再动手」「门禁全绿才准提测」写进了文档，但<B>没有强制力</B>——一忙就跳过，质量门禁形同虚设。</p></div>
+    </div>
+    <p class="flow-note" style="margin-top:24px">一句话：<b style="font-size:15px">流程是对的，缺的是把它变成「系统强制执行的流程」。</b></p>
+  </div>
+</section>
+
+<!-- ============ EXPERIENCE ============ -->
+<section class="xp">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">个人经验</span>
+      <h2>从真实项目里，长出来的六条经验</h2>
+      <p class="sec-sub">与其讲这个工具，不如先讲我踩过的坑。下面每一条都来自真实业务里的教训，也都决定了工具长什么样。</p>
+    </div>
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="num">1</div>
+        <h3>让 AI 自己写、自己验，是自欺</h3>
+        <p class="from"><b>怎么来的：</b>写代码的 AI 验收自己的代码，永远说「没问题」——它看不见自己的盲区，跟人一样。</p>
+        <p class="land"><b>怎么落地：</b>验收、Review 用全新独立会话、只读权限，不给实现过程，只让它「挑毛病」。</p>
+      </div>
+      <div class="card">
+        <div class="num">2</div>
+        <h3>人不该写用例，该写验收标准</h3>
+        <p class="from"><b>怎么来的：</b>靠人设计全量测试用例不现实；但人最清楚「要什么、边界在哪」——这是决策，不是穷举。</p>
+        <p class="land"><b>怎么落地：</b>产品角色先澄清出验收标准（AC），人确认后才动手——「先想清楚，再写代码」。</p>
+      </div>
+      <div class="card">
+        <div class="num">3</div>
+        <h3>聊天框留不住东西，桩才留得住</h3>
+        <p class="from"><b>怎么来的：</b>跟 AI 聊得再深，关掉窗口就没了；换个会话，上下文全断。</p>
+        <p class="land"><b>怎么落地：</b>每一步产出强制落盘成文档（需求记录、变更清单），换人、换会话都能接上。</p>
+      </div>
+      <div class="card">
+        <div class="num">4</div>
+        <h3>卡点靠自觉，等于没有卡点</h3>
+        <p class="from"><b>怎么来的：</b>「先确认再动手」「门禁全绿才提测」写进文档没用——一忙就跳过。</p>
+        <p class="land"><b>怎么落地：</b>关键节点做成系统强制的人工确认，AI 永远不能自己说「做完了」。</p>
+      </div>
+      <div class="card">
+        <div class="num">5</div>
+        <h3>流程要能改，工具才活得久</h3>
+        <p class="from"><b>怎么来的：</b>每个团队、每个需求的节奏都不一样，写死的流程用两次就烦了。</p>
+        <p class="land"><b>怎么落地：</b>角色、顺序、卡点位置全部可配置——改配置，不改代码。</p>
+      </div>
+      <div class="card">
+        <div class="num">6</div>
+        <h3>真跑一遍，才知道流程哪儿有洞</h3>
+        <p class="from"><b>怎么来的：</b>把整个流程完整自测一遍，立刻暴露出两个设计缺陷——「卡点后不自动接续」和「审查结果没落库」。</p>
+        <p class="land"><b>怎么落地：</b>工具自带一套完整自测脚本，流程一改先自证，再交付。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ IDEA ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">经验的落地</span>
+      <h2>六条经验，汇成一个流程</h2>
+      <p class="sec-sub">上面每条经验，在工具里都有对应的机制。整条流程长这样——<B>管理者自动调度</B>（谁来、什么时候上场）、<B>产出强制落盘</B>（每一步都留下文档）、<B>卡点强制确认</B>（人只在关键处点头）。</p>
+    </div>
+    <div class="quote">
+      「聊天框是表象，<span style="color:var(--brand)">桩</span> 和 <span style="color:var(--accent)">卡点</span> 才是实质。
+      <small>—— 聊天只是过程，可追溯的产出（桩）和强制的人工确认（卡点）才是流程的骨架。</small>
+    </div>
+    <div class="concept">
+      <div class="concept-box">
+        <h3>桩 · Stakes</h3>
+        <div class="en">每步产出强制落成文档</div>
+        <ul class="stake">
+          <li><B>需求记录.md</B>：需求理解、验收标准 AC、自测报告、各方审查意见、变更记录，全部沉淀成一份结构化文档</li>
+          <li><B>部署变更清单.md</B>：数据库、配置、权限、定时任务……上线要做什么一目了然</li>
+          <li>桩放在固定目录，<B>团队任何成员都能打开复用</B>，流程可复制</li>
+        </ul>
+      </div>
+      <div class="concept-box">
+        <h3>卡点 · Checkpoints</h3>
+        <div class="en">关键节点强制人工确认</div>
+        <ul class="check">
+          <li>出验收标准后 → <B>你确认</B>，才进下一步</li>
+          <li>实现自测后 → <B>你确认</B>，才进对抗验收</li>
+          <li>三方审查后 → <B>你合并判断</B>，才放行</li>
+          <li>人始终在环上，<B>AI 永远不能自己说「做完了」</B></li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FLOW ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">完整流程</span>
+      <h2>一个需求，从头到尾怎么走</h2>
+      <p class="sec-sub">用户只做两件事：说一句需求 + 在卡点处回答。其余由管理者调度 AI 角色完成。</p>
+    </div>
+    <div class="flow">
+      <div class="flow-node"><span class="step">一句话</span>需求</div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-node"><span class="step">产品角色</span>澄清 · 出验收标准</div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-node check"><span class="step">🔒 卡点A</span>确认 AC</div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-node"><span class="step">实现角色</span>改代码 · 自测</div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-node check"><span class="step">🔒 卡点B</span>确认自测</div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-node"><span class="step">验收/Review/DBA</span>三方对抗</div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-node check"><span class="step">🔒 卡点C</span>合并判断</div>
+      <div class="flow-arrow">→</div>
+      <div class="flow-node"><span class="step">✔</span>完成 · 桩落盘</div>
+    </div>
+    <div class="legend">
+      <span><i style="background:#fff;border:1px solid #cbd5e1"></i>AI 干活</span>
+      <span><i style="background:#ecfdf5"></i>🔒 人工确认卡点</span>
+    </div>
+    <p class="flow-note">发现中/高危问题？对抗验收后自动回到实现修复（默认最多 3 轮），修好再验——<B>质量闭环</B>。</p>
+  </div>
+</section>
+
+<!-- ============ ROLES ============ -->
+<section class="roles">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">角色分工</span>
+      <h2>管理者 + 各司其职的 AI 专家</h2>
+      <p class="sec-sub">每个角色是独立的 AI 会话，上下文互不干扰，只通过「桩」交接——就像真实团队只通过文档和评审交接一样。</p>
+    </div>
+    <div class="grid grid-3">
+      <div class="card">
+        <div class="role-icon" style="background:#7c3aed">🧭</div>
+        <h3>管理者</h3>
+        <p>唯一中枢。听懂用户说什么、调度谁上场、把产出落成桩、在每个卡点把问题抛回给人。</p>
+      </div>
+      <div class="card">
+        <div class="role-icon" style="background:#059669">📋</div>
+        <h3>产品角色</h3>
+        <p>把一句话需求问清楚：给谁用、什么场景、边界在哪，最后产出可执行的验收标准（AC）。</p>
+        <span class="perm none">纯对话</span>
+      </div>
+      <div class="card">
+        <div class="role-icon" style="background:#d97706">🛠</div>
+        <h3>实现角色</h3>
+        <p>按验收标准在真实代码库中写代码、写验证、跑验证，输出自测报告。</p>
+        <span class="perm write">可改代码</span>
+      </div>
+      <div class="card">
+        <div class="role-icon" style="background:#dc2626">🔍</div>
+        <h3>验收角色</h3>
+        <p>独立挑毛病：哪条验收标准没满足、边界漏了、把已有功能改坏了？逐条核对。</p>
+        <span class="perm read">只读</span>
+      </div>
+      <div class="card">
+        <div class="role-icon" style="background:#7c3aed">🧐</div>
+        <h3>Review</h3>
+        <p>只看代码质量：逻辑隐患、边界缺失、潜在崩溃，跟功能无关，就挑代码本身的毛病。</p>
+        <span class="perm read">只读</span>
+      </div>
+      <div class="card">
+        <div class="role-icon" style="background:#0891b2">🗄</div>
+        <h3>DBA</h3>
+        <p>审数据库：SQL 会不会慢、会不会锁表、要不要加索引——上线前先把库的问题挡掉。</p>
+        <span class="perm read">只读</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ CONFIGURABLE ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">可配置编排</span>
+      <h2>流程不是写死的，团队可以自己「搭」</h2>
+      <p class="sec-sub">每个团队习惯不一样：有的要多一道安全审查，有的想跳过某个确认点。不用改代码，改一个配置文件，或直接在界面上拖，流程就变。</p>
+    </div>
+    <div class="grid grid-3">
+      <div class="card"><div class="num">+</div><h3>新增角色</h3><p>比如「安全审查角色」「测试角色」，给它一个名字、一段提示词、一种权限（只读 / 可改码），就加入流程。</p></div>
+      <div class="card"><div class="num">⇅</div><h3>调整顺序</h3><p>谁先谁后、谁和谁对抗，都按团队节奏来。</p></div>
+      <div class="card"><div class="num">🔒</div><h3>自定义卡点</h3><p>在任意一步插一个「人工确认」，强制人等把关——流程更严谨，或者更顺滑，团队说了算。</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ VALUE ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">价值</span>
+      <h2>它带来什么</h2>
+    </div>
+    <div class="value">
+      <div class="value-item"><div class="big">📑</div><h3>产出可追溯</h3><p>每个需求都有完整文档，换人接手、团队复用、事后复盘都有据可查</p></div>
+      <div class="value-item"><div class="big">🎯</div><h3>需求先想清楚</h3><p>先出验收标准再动手，从源头减少「做出来不是要的」</p></div>
+      <div class="value-item"><div class="big">🛡</div><h3>质量有把关</h3><p>独立验收 + 代码评审 + 数据库审查，三道关口拦问题</p></div>
+      <div class="value-item"><div class="big">🤝</div><h3>人在环上</h3><p>关键节点人工确认，AI 辅助，不是 AI 替你做主</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ DEMO ============ -->
+<section class="demo">
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">现场演示建议</span>
+      <h2>一个需求，走完全程</h2>
+      <p class="sec-sub">演示最有说服力的方式是让流程自己说话——选一个小而真实的改动，全程无需代码细节。</p>
+    </div>
+    <ol>
+      <li><B>演示前</B>：准备一个小测试代码库，绑定到工具里</li>
+      <li><B>输入一句需求</B>：比如「给工具库加一个两数相减的函数，支持负数」</li>
+      <li><B>看产品角色澄清</B>：它反问，我们回答，直到它产出验收标准</li>
+      <li><B>在卡点 A 确认</B>：验收标准没问题，放行进实现</li>
+      <li><B>看实现角色真改代码</B>：改真实文件、跑自测，输出自测报告</li>
+      <li><B>在卡点 B / C 确认</B>：看三方对抗提出什么、怎么拦截问题</li>
+      <li><B>打开「桩」</B>：展示落盘的需求记录文档——这就是团队能复制的东西</li>
+    </ol>
+  </div>
+</section>
+
+<!-- ============ ROADMAP ============ -->
+<section>
+  <div class="wrap">
+    <div class="sec-head">
+      <span class="sec-tag">下一步</span>
+      <h2>后续规划</h2>
+    </div>
+    <div class="roadmap">
+      <div class="road-item"><div class="dot"></div><p><B>更多角色模板</B>：安全审查、性能测试、运维上线等常用角色开箱即用</p></div>
+      <div class="road-item"><div class="dot"></div><p><B>管理者统一提炼</B>：总览总结由管理者统一生成，角色只管干活</p></div>
+      <div class="road-item"><div class="dot"></div><p><B>多人 / 多项目</B>：从个人工具走向团队协同，支持项目级隔离与权限</p></div>
+      <div class="road-item"><div class="dot"></div><p><B>自动分诊</B>：按问题严重度自动决定修复 / 人工介入，卡点更智能</p></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FOOTER ============ -->
+<footer>
+  <div class="mini-flow">
+    <span>需求</span><span>澄清</span><span>验收标准</span><span>🔒确认</span><span>实现</span><span>🔒确认</span><span>对抗</span><span>🔒确认</span><span>完成</span>
+  </div>
+  AI Coding Orchestrator · 多角色 AI 协作工具 · 桩 和 卡点，是流程的骨架
+</footer>
+
+</body>
+</html>
