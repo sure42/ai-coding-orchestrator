@@ -1,4 +1,4 @@
-// 验证 ClaudeCodeClient：能拉起 fs.exe、流式事件正确、同一 --session-id 保持上下文
+// 验证 ClaudeCodeClient：能拉起 CC 子进程、流式事件正确、同一 --session-id 保持上下文
 import { ClaudeCodeClient } from "../lib/ai/claudeCodeClient";
 import { SendOptions } from "../lib/ai/AIClient";
 

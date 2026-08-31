@@ -1,16 +1,14 @@
 // lib/ai/claudeCodeClient.ts
 // AIClient 的 Claude Code headless 实现：
-// 拉起 fs.exe 子进程，给输入（-p prompt）、监听输出（--output-format stream-json）。
+// 拉起 Claude Code 子进程，给输入（-p prompt）、监听输出（--output-format stream-json）。
 // 每个角色 = 一个独立 --session-id 会话，上下文天然隔离。
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { AIClient, AIEvent, AIMessage, SendOptions } from "./AIClient";
 
-// 本机 CC 可执行文件（本机装的叫 fs，不是 claude）。可用环境变量 CC_BIN 覆盖。
-const CC_BIN =
-  process.env.CC_BIN ??
-  "D:\\npm-global\\node_modules\\@anthropic-ai\\claude-code\\bin\\fs.exe";
+// CC 可执行文件，默认 claude。若本机安装名不同（如 fs），用环境变量 CC_BIN 指定。
+const CC_BIN = process.env.CC_BIN ?? "claude";
 
 export class ClaudeCodeClient implements AIClient {
   async *send(

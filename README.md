@@ -41,7 +41,7 @@
 ┌───────▼───────┐            ┌────────▼──────────┐
 │ AIClient      │            │ Storage           │
 │ ClaudeCodeClient│          │ FileStorage       │
-│ (fs.exe 子进程)│            │ (docs 落盘)       │
+│ (CC 子进程)    │            │ (docs 落盘)       │
 └───────┬───────┘            └────────┬──────────┘
         │ --session-id / --resume     │ docs/<月>/<需求>/
         │ --add-dir 绑定代码库         │   需求记录.md
@@ -50,7 +50,7 @@
    Claude Code headless            本地文件系统
 ```
 
-- **AI 调用层**：不是 API SDK，而是直接拉起 Claude Code headless 子进程（本机 `fs.exe`），给输入、监听 stream-json 输出。每个角色一个独立会话
+- **AI 调用层**：不是 API SDK，而是直接拉起 Claude Code headless 子进程，给输入、监听 stream-json 输出。每个角色一个独立会话
 - **存储层**：桩文档 + 消息落盘到 `docs/<月份>/<需求名>/`，团队可复制流程
 
 ## 运行
@@ -59,7 +59,7 @@
 
 - Node.js 18.18+（实测 22）
 - pnpm 11+
-- 本机已安装 Claude Code（可执行文件名可能是 `claude` 或 `fs`，用 `CC_BIN` 指定）
+- 本机已安装 Claude Code（可执行文件名因安装而异，用 `CC_BIN` 指定）
 
 ### 安装
 
@@ -73,7 +73,7 @@ pnpm install
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `CC_BIN` | Claude Code 可执行文件路径 | 本机 fs.exe |
+| `CC_BIN` | Claude Code 可执行文件路径 | `claude` |
 | `CC_TIMEOUT_MS` | CC 子进程超时（毫秒） | 600000（10 分钟） |
 | `STORAGE_ROOT` | 桩文档根目录 | `./docs` |
 | `PORT` | 服务端口 | 3000 |
