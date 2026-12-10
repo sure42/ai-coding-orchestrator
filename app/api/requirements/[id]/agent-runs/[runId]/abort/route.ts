@@ -4,6 +4,7 @@ import { getRepository } from "@/lib/devflow/runtime";
 import { abortRun } from "@/lib/devflow/runRegistry";
 import { publish } from "@/lib/devflow/events";
 import { DevflowError } from "@/lib/devflow/types";
+import { requireRequirementAccess, requireRole } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,6 +15,8 @@ export async function POST(
 ) {
   try {
     const { id, runId } = await params;
+    await requireRole("member", "admin", "owner");
+    await requireRequirementAccess(id);
     const repo = await getRepository();
     repo.getAgentRun(id, runId); // 校验 run 属于该需求
     const aborted = abortRun(runId);

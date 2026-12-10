@@ -2,6 +2,7 @@
 import { errorResponse } from "@/lib/devflow/http";
 import { getRepository } from "@/lib/devflow/runtime";
 import { readRunEvents } from "@/lib/devflow/runIO";
+import { requireRequirementAccess } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,6 +13,7 @@ export async function GET(
 ) {
   try {
     const { id, runId } = await params;
+    await requireRequirementAccess(id);
     const repo = await getRepository();
     const run = repo.getAgentRun(id, runId);
     const requirement = repo.getRequirement(id);

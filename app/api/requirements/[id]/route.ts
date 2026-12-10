@@ -4,6 +4,7 @@ import { errorResponse, readJson } from "@/lib/devflow/http";
 import { getRepository } from "@/lib/devflow/runtime";
 import { withRequirementLock } from "@/lib/devflow/lock";
 import { STAGES } from "@/lib/devflow/stages";
+import { requireRequirementAccess, requireRole } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,6 +15,7 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
+    await requireRequirementAccess(id);
     const repo = await getRepository();
     const requirement = repo.getRequirement(id);
     return Response.json({
@@ -36,6 +38,8 @@ export async function PUT(
 ) {
   try {
     const { id } = await params;
+    await requireRole("member", "admin", "owner");
+    await requireRequirementAccess(id);
     const body = await readJson<{
       title?: string;
       repoDir?: string | null;

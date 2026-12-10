@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import * as path from "node:path";
 import { errorResponse } from "@/lib/devflow/http";
 import { getRepository } from "@/lib/devflow/runtime";
+import { requireRequirementAccess } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,6 +14,7 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
+    await requireRequirementAccess(id);
     const repo = await getRepository();
     const req = repo.getRequirement(id);
     try {

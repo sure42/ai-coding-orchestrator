@@ -1,6 +1,6 @@
 // GET /api/requirements/[id]/verifications/commands — 白名单验证命令（仅 enabled）
 import { errorResponse } from "@/lib/devflow/http";
-import { getRepository } from "@/lib/devflow/runtime";
+import { requireRequirementAccess } from "@/lib/modules/identity/auth";
 import { getVerificationService } from "@/lib/modules/verification/service";
 
 export const runtime = "nodejs";
@@ -12,8 +12,7 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
-    const repo = await getRepository();
-    repo.getRequirement(id); // 404 REQUIREMENT_NOT_FOUND，与兄弟路由一致
+    await requireRequirementAccess(id);
     const service = await getVerificationService();
     const commands = service.listCommands().map((c) => ({
       key: c.key,

@@ -1,5 +1,6 @@
 // GET /api/requirements/[id]/verifications/[jobId]/logs?offset=0&limit=500
 import { errorResponse } from "@/lib/devflow/http";
+import { requireRequirementAccess } from "@/lib/modules/identity/auth";
 import { getVerificationService } from "@/lib/modules/verification/service";
 
 export const runtime = "nodejs";
@@ -11,6 +12,7 @@ export async function GET(
 ) {
   try {
     const { id, jobId } = await params;
+    await requireRequirementAccess(id);
     const url = new URL(req.url);
     const offset = clampInt(url.searchParams.get("offset"), 0);
     const limit = clampInt(url.searchParams.get("limit"), 500, 1, 1000);

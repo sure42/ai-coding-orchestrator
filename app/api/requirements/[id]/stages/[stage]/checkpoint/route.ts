@@ -5,6 +5,7 @@ import { getRepository } from "@/lib/devflow/runtime";
 import { publish } from "@/lib/devflow/events";
 import { withRequirementLock } from "@/lib/devflow/lock";
 import { CheckpointDecision, DevflowError, GateResult } from "@/lib/devflow/types";
+import { requireRequirementAccess, requireRole } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,6 +16,8 @@ export async function POST(
 ) {
   try {
     const { id, stage } = await params;
+    await requireRole("member", "admin", "owner");
+    await requireRequirementAccess(id);
     const n = parseStage(stage);
     const body = await readJson<{
       decision?: CheckpointDecision;

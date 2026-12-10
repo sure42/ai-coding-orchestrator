@@ -4,6 +4,7 @@ import { errorResponse, readJson } from "@/lib/devflow/http";
 import { getRepository } from "@/lib/devflow/runtime";
 import { withRequirementLock } from "@/lib/devflow/lock";
 import { DevflowError } from "@/lib/devflow/types";
+import { requireRequirementAccess, requireRole } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,6 +15,7 @@ export async function GET(
 ) {
   try {
     const { id, artifactId } = await params;
+    await requireRequirementAccess(id);
     const repo = await getRepository();
     return Response.json(repo.getArtifact(id, artifactId));
   } catch (e) {
@@ -27,6 +29,8 @@ export async function PATCH(
 ) {
   try {
     const { id, artifactId } = await params;
+    await requireRole("member", "admin", "owner");
+    await requireRequirementAccess(id);
     const body = await readJson<{ content?: string }>(req);
     if (typeof body.content !== "string") {
       throw new DevflowError("缺少 content", 400, "CONTENT_REQUIRED");

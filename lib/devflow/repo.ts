@@ -87,6 +87,8 @@ export class Repository {
     title: string;
     rawInput: string;
     repoDir?: string;
+    teamId?: string;
+    ownerUserId?: string;
   }): Requirement {
     const title = input.title?.trim();
     const rawInput = input.rawInput?.trim();
@@ -102,8 +104,8 @@ export class Repository {
       this.db
         .prepare(
           `INSERT INTO requirements
-           (id,title,raw_input,status,current_stage,owner,workspace_dir,repo_dir,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?)`,
+           (id,title,raw_input,status,current_stage,owner,workspace_dir,repo_dir,team_id,owner_user_id,created_at,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           id,
@@ -111,9 +113,11 @@ export class Repository {
           rawInput,
           "active",
           0,
-          "me",
+          input.ownerUserId ?? "me",
           workspaceDir,
           input.repoDir?.trim() || null,
+          input.teamId ?? null,
+          input.ownerUserId ?? null,
           now,
           now,
         );
@@ -131,18 +135,23 @@ export class Repository {
     });
   }
 
-  listRequirements(): Requirement[] {
-    const rows = this.db
-      .prepare(`SELECT * FROM requirements ORDER BY updated_at DESC`)
-      .all() as any[];
+  listRequirements(teamId?: string): Requirement[] {
+    const rows = (teamId
+      ? this.db
+          .prepare(`SELECT * FROM requirements WHERE team_id = ? ORDER BY updated_at DESC`)
+          .all(teamId)
+      : this.db.prepare(`SELECT * FROM requirements ORDER BY updated_at DESC`).all()) as any[];
     return rows.map(mapRequirement);
   }
 
-  getRequirement(id: string): Requirement {
+  getRequirement(id: string, teamId?: string): Requirement {
     const row = this.db
       .prepare(`SELECT * FROM requirements WHERE id = ?`)
       .get(id) as any;
     if (!row) throw new DevflowError("需求不存在", 404, "REQUIREMENT_NOT_FOUND");
+    if (teamId && row.team_id != null && String(row.team_id) !== teamId) {
+      throw new DevflowError("需求不存在", 404, "REQUIREMENT_NOT_FOUND");
+    }
     return mapRequirement(row);
   }
 
@@ -1509,6 +1518,8 @@ function mapRequirement(r: any): Requirement {
     owner: r.owner,
     workspaceDir: r.workspace_dir,
     repoDir: r.repo_dir ?? undefined,
+    teamId: r.team_id ?? undefined,
+    ownerUserId: r.owner_user_id ?? undefined,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };

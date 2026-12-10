@@ -5,6 +5,7 @@ import { getVerificationService } from "@/lib/modules/verification/service";
 import { assertAllowedBin } from "@/lib/modules/execution/localRunner";
 import { DevflowError } from "@/lib/devflow/types";
 import { GateKey, VerificationCommand } from "@/lib/core/ports";
+import { requireRole, requireUser } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,6 +14,7 @@ const GATE_KEYS = new Set(["ac", "smoke", "regression", "regressionFinalCode", "
 
 export async function GET() {
   try {
+    await requireUser();
     const service = await getVerificationService();
     return Response.json({ commands: service.listCommandsAll() });
   } catch (e) {
@@ -22,6 +24,7 @@ export async function GET() {
 
 export async function PUT(req: Request) {
   try {
+    await requireRole("admin", "owner");
     const body = await readJson<{ commands?: any[] }>(req);
     if (!Array.isArray(body.commands)) {
       throw new DevflowError("commands 必须是数组", 400, "BAD_COMMANDS");

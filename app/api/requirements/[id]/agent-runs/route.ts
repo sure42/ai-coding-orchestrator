@@ -7,6 +7,7 @@ import { publish } from "@/lib/devflow/events";
 import { abortRun } from "@/lib/devflow/runRegistry";
 import { withRequirementLock } from "@/lib/devflow/lock";
 import { AgentAdapterKind, AgentRole, DevflowError } from "@/lib/devflow/types";
+import { requireRequirementAccess, requireRole } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,6 +18,7 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
+    await requireRequirementAccess(id);
     const repo = await getRepository();
     return Response.json(repo.listAgentRuns(id));
   } catch (e) {
@@ -30,6 +32,8 @@ export async function POST(
 ) {
   try {
     const { id } = await params;
+    await requireRole("member", "admin", "owner");
+    await requireRequirementAccess(id);
     const body = await readJson<{
       stage?: number | string;
       role?: AgentRole;

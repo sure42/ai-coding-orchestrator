@@ -5,12 +5,14 @@ import { DEFAULTS, DevflowConfig, saveDevflowConfig } from "@/lib/devflow/config
 import { getDevflowConfig, resetRuntime } from "@/lib/devflow/runtime";
 import { hasActiveRuns } from "@/lib/devflow/runRegistry";
 import { DevflowError } from "@/lib/devflow/types";
+import { requireRole, requireUser } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
+    await requireUser();
     const config = await getDevflowConfig();
     return Response.json({ config, defaults: DEFAULTS });
   } catch (e) {
@@ -20,6 +22,7 @@ export async function GET() {
 
 export async function PUT(req: Request) {
   try {
+    await requireRole("admin", "owner");
     if (hasActiveRuns()) {
       throw new DevflowError(
         "有运行中的 Agent，保存设置会关闭数据库；请先中止或等待运行结束",

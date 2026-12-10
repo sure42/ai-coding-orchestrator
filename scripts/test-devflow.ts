@@ -37,6 +37,17 @@ import { migrateVerification, recoverStaleVerificationJobs, VERIFICATION_SCHEMA_
 import { SqliteVerificationStore } from "../lib/modules/verification/store";
 import type { JobEvidence } from "../lib/core/ports";
 import { SystemClock } from "../lib/core/ports";
+import { getAuthMode, resetAuthMode, LOCAL_USER, TeamRole, AuthUser } from "../lib/modules/identity/config";
+import { IDENTITY_SCHEMA_SQL, migrateIdentity, bootstrapIdentity } from "../lib/modules/identity/schema";
+import { hashPassword, verifyPassword } from "../lib/modules/identity/crypto";
+import { createSession, hashToken, serializeCookie, clearCookie, isSessionExpired, shouldSlideSession } from "../lib/modules/identity/session";
+import { SqliteIdentityStore } from "../lib/modules/identity/store";
+import type { MemberRecord } from "../lib/modules/identity/store";
+import {
+  getAuthUser, assertRole, assertRequirementAccess, assertMemberRoleChange, assertMemberRemoval,
+  resolveUserFromToken, register, login,
+} from "../lib/modules/identity/auth";
+import type { Requirement } from "../lib/devflow/types";
 import { LocalRunner, assertAllowedBin, resolveCommandCwd } from "../lib/modules/execution/localRunner";
 import { VerificationLog, readVerificationLog } from "../lib/modules/execution/verificationLog";
 import { VerificationService, getVerificationService } from "../lib/modules/verification/service";
@@ -1378,5 +1389,286 @@ test("验证服务：resetRuntime 清空单例缓存，重建后可继续使用"
     if (prevWs === undefined) delete process.env.WORKSPACE_ROOT;
     else process.env.WORKSPACE_ROOT = prevWs;
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("身份 schema：建五表 + requirements 加列 + 默认团队 + 幂等", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-ischema-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "i.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(`CREATE TABLE requirements (id TEXT PRIMARY KEY);`); // 最小旧库
+    migrateIdentity(db);
+    const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as any[])
+      .map((r) => String(r.name));
+    for (const t of ["users", "sessions", "teams", "team_members", "identity_audit"]) {
+      assert.ok(tables.includes(t));
+    }
+    const cols = (db.prepare(`SELECT name FROM pragma_table_info('requirements')`).all() as any[])
+      .map((r) => String(r.name));
+    assert.ok(cols.includes("team_id"));
+    assert.ok(cols.includes("owner_user_id"));
+    assert.ok(db.prepare(`SELECT id FROM teams WHERE slug='default'`).get());
+    migrateIdentity(db); // 幂等
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM teams`).get() as any).n, 1);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("引导：auth=on 且已有用户时旧需求迁移到 default 团队", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-boot-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "b.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(`CREATE TABLE requirements (id TEXT PRIMARY KEY, title TEXT, team_id TEXT, owner_user_id TEXT);`);
+    migrateIdentity(db);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO requirements (id, title) VALUES ('r1','旧需求')`).run();
+    db.prepare(
+      `INSERT INTO users (id, username, display_name, password_hash, status, created_at, updated_at)
+       VALUES ('u1','alice','Alice','x','active',?,?)`,
+    ).run(now, now);
+    bootstrapIdentity(db, true);
+    const team = db.prepare(`SELECT id FROM teams WHERE slug='default'`).get() as any;
+    assert.equal((db.prepare(`SELECT team_id FROM requirements WHERE id='r1'`).get() as any).team_id, team.id);
+    // 无用户时不迁移
+    db.prepare(`UPDATE requirements SET team_id=NULL WHERE id='r1'`).run();
+    db.prepare(`DELETE FROM users`).run();
+    bootstrapIdentity(db, true);
+    assert.equal((db.prepare(`SELECT team_id FROM requirements WHERE id='r1'`).get() as any).team_id, null);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("身份：scrypt 哈希可验证且同口令两次盐不同", () => {
+  const h1 = hashPassword("correct horse");
+  const h2 = hashPassword("correct horse");
+  assert.notEqual(h1, h2);
+  assert.ok(h1.startsWith("scrypt$16384$8$1$"));
+  assert.equal(verifyPassword("correct horse", h1), true);
+  assert.equal(verifyPassword("wrong", h1), false);
+  assert.equal(verifyPassword("correct horse", "not-a-phc"), false);
+});
+
+test("身份：verifyPassword 拒绝越界 PHC 参数", () => {
+  const salt = Buffer.alloc(16, 1).toString("base64");
+  const key = Buffer.alloc(64, 2).toString("base64");
+  // N 非 2 的幂
+  assert.equal(verifyPassword("x", `scrypt$20000$8$1$${salt}$${key}`), false);
+  // N 超上界（2^18）
+  assert.equal(verifyPassword("x", `scrypt$262144$8$1$${salt}$${key}`), false);
+  // N 低于下界（2^13）
+  assert.equal(verifyPassword("x", `scrypt$8192$8$1$${salt}$${key}`), false);
+  // r 越界
+  assert.equal(verifyPassword("x", `scrypt$16384$32$1$${salt}$${key}`), false);
+  // p 越界
+  assert.equal(verifyPassword("x", `scrypt$16384$8$8$${salt}$${key}`), false);
+  // salt 过短
+  assert.equal(verifyPassword("x", `scrypt$16384$8$1$AA$${key}`), false);
+});
+
+test("会话：token 只存哈希、Cookie 序列化、过期/滑动判定", () => {
+  const { rawToken, record } = createSession("u1", new Date().toISOString());
+  assert.notEqual(record.tokenHash, rawToken);
+  assert.equal(record.tokenHash, hashToken(rawToken));
+  assert.equal(record.tokenHash.length, 64);
+  const cookie = serializeCookie(rawToken, false);
+  assert.match(cookie, /devflow_session=/);
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /SameSite=Lax/);
+  assert.doesNotMatch(cookie, /Secure/);
+  assert.match(serializeCookie(rawToken, true), /Secure/);
+  assert.match(clearCookie(), /Max-Age=0/);
+  assert.equal(isSessionExpired(new Date(Date.now() - 1000).toISOString(), new Date().toISOString()), true);
+  assert.equal(isSessionExpired(record.expiresAt, new Date().toISOString()), false);
+  assert.equal(shouldSlideSession(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(), new Date().toISOString()), true);
+  assert.equal(shouldSlideSession(record.lastSeenAt, new Date().toISOString()), false);
+});
+
+test("身份存储：用户/会话/成员 CRUD + 审计", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    assert.equal(store.countUsers(), 0);
+    const alice = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    assert.equal(store.getUserByUsername("alice")?.id, alice.id);
+    assert.equal(store.getUserByUsername("Alice"), null); // 大小写区分（服务层转小写）
+    store.addMember("t1", alice.id, "owner");
+    assert.equal(store.getUserMembership(alice.id)?.role, "owner");
+    assert.equal(store.countAdmins("t1"), 1);
+
+    const { record } = createSession(alice.id, now);
+    store.createSession(record);
+    assert.equal(store.getSessionByTokenHash(record.tokenHash)?.id, record.id);
+    store.touchSession(record.id, now, now);
+    store.deleteExpiredSessionsForUser(alice.id, new Date(Date.now() + 1000).toISOString());
+    assert.equal(store.getSessionByTokenHash(record.tokenHash), null);
+
+    store.audit({ actorUserId: alice.id, actorUsername: alice.username, action: "user.register", targetType: "user", targetId: alice.id });
+    assert.equal(store.listAudit().length, 1);
+    assert.equal(store.listAudit()[0].action, "user.register");
+  } finally {
+    db.close();
+  }
+});
+
+test("auth-off：getAuthUser 返回合成身份，权限断言放行", async () => {
+  assert.equal(getAuthMode(), "off");
+  const user = await getAuthUser();
+  assert.equal(user?.id, "local");
+  assert.equal(user?.role, "owner");
+  assert.doesNotThrow(() => assertRole(user!, ["owner"]));
+  assert.doesNotThrow(() => assertRole(user!, ["member", "admin", "owner"]));
+});
+
+test("RBAC：assertRole 允许/拒绝矩阵", () => {
+  const base = { id: "v", username: "v", displayName: "v", teamId: "t" };
+  const viewer = { ...base, role: "viewer" as TeamRole };
+  assert.doesNotThrow(() => assertRole(viewer, ["viewer", "member", "admin", "owner"]));
+  assert.throws(() => assertRole(viewer, ["member", "admin", "owner"]), (e: any) => e.code === "FORBIDDEN");
+  const member = { ...base, role: "member" as TeamRole };
+  assert.throws(() => assertRole(member, ["admin", "owner"]), (e: any) => e.code === "FORBIDDEN");
+  assert.doesNotThrow(() => assertRole(member, ["member", "admin", "owner"]));
+  const admin = { ...base, role: "admin" as TeamRole };
+  assert.doesNotThrow(() => assertRole(admin, ["admin", "owner"]));
+  assert.throws(() => assertRole(admin, ["owner"]), (e: any) => e.code === "FORBIDDEN");
+});
+
+test("RBAC：跨团队需求访问 404（assertRequirementAccess）", () => {
+  const userA = { id: "a", username: "a", displayName: "a", teamId: "team-a", role: "owner" as TeamRole };
+  const base = { id: "r1", title: "x", rawInput: "", status: "active", currentStage: 0, owner: "me", workspaceDir: "w", createdAt: "", updatedAt: "" };
+  const reqB = { ...base, teamId: "team-b" } as unknown as Requirement;
+  assert.throws(() => assertRequirementAccess(userA, reqB), (e: any) => e.code === "REQUIREMENT_NOT_FOUND");
+  assert.doesNotThrow(() => assertRequirementAccess(userA, { ...base, teamId: "team-a" } as unknown as Requirement));
+  assert.doesNotThrow(() => assertRequirementAccess(userA, { ...base, teamId: undefined } as unknown as Requirement)); // off/legacy 不过滤
+});
+
+test("RBAC：admin 不能改 owner / 不能移除最后一个 admin（409）", () => {
+  const admin = { id: "a", username: "a", displayName: "a", teamId: "t", role: "admin" as TeamRole };
+  const owner = { teamId: "t", userId: "o", username: "o", displayName: "o", role: "owner" as TeamRole, createdAt: "x" } as MemberRecord;
+  const admin2 = { teamId: "t", userId: "a2", username: "a2", displayName: "a2", role: "admin" as TeamRole, createdAt: "x" } as MemberRecord;
+  assert.throws(() => assertMemberRoleChange(admin, owner, "member", 2), (e: any) => e.code === "OWNER_IMMUTABLE");
+  assert.throws(() => assertMemberRemoval(admin, owner, 2), (e: any) => e.code === "OWNER_IMMUTABLE");
+  assert.throws(() => assertMemberRoleChange(admin, admin2, "member", 1), (e: any) => e.code === "LAST_ADMIN");
+  assert.throws(() => assertMemberRemoval(admin, admin2, 1), (e: any) => e.code === "LAST_ADMIN");
+  assert.doesNotThrow(() => assertMemberRoleChange(admin, admin2, "member", 2));
+});
+
+test("会话：过期被拒绝 + token 不可逆 + 滑动刷新", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-sess-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "s.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+
+    const { rawToken, record } = createSession(user.id, now);
+    store.createSession(record);
+    const resolved = await resolveUserFromToken(store, rawToken);
+    assert.equal(resolved?.role, "owner");
+    assert.equal(store.getSessionByTokenHash(rawToken), null); // raw 不落库
+    assert.ok(store.getSessionByTokenHash(record.tokenHash));
+
+    const r2 = createSession(user.id, now);
+    store.createSession(r2.record);
+    store.touchSession(r2.record.id, now, new Date(Date.now() - 1000).toISOString()); // 过期
+    assert.equal(await resolveUserFromToken(store, r2.rawToken), null);
+
+    const r3 = createSession(user.id, now);
+    store.createSession(r3.record);
+    store.touchSession(r3.record.id, new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(), r3.record.expiresAt);
+    await resolveUserFromToken(store, r3.rawToken); // 触发滑动
+    const updated = store.getSessionByTokenHash(r3.record.tokenHash)!;
+    assert.ok(new Date(updated.lastSeenAt).getTime() > Date.now() - 60 * 1000);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("注册/登录：首位注册者为 owner；REGISTRATION_CLOSED / INVALID_CREDENTIALS", async () => {
+  const prev = process.env.DEVFLOW_AUTH;
+  process.env.DEVFLOW_AUTH = "on";
+  resetAuthMode();
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-reg-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "r.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const { user } = await register({ username: "Alice", password: "password123", displayName: "Alice" }, "", store);
+    assert.equal(user.role, "owner");
+    assert.equal(user.teamId, "t1");
+    assert.equal(store.getUserByUsername("alice")?.id, user.id);
+    await assert.rejects(() => register({ username: "bob", password: "password123" }, "", store), (e: any) => e.code === "REGISTRATION_CLOSED");
+    await assert.rejects(() => register({ username: "carol", password: "short" }, "", store), (e: any) => e.code === "PASSWORD_TOO_SHORT");
+    await assert.rejects(() => login({ username: "alice", password: "wrong-pass" }, "", store), (e: any) => e.code === "INVALID_CREDENTIALS");
+    const ok = await login({ username: "Alice", password: "password123" }, "", store);
+    assert.equal(ok.user.username, "alice");
+    assert.equal(ok.team.slug, "default");
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.DEVFLOW_AUTH;
+    else process.env.DEVFLOW_AUTH = prev;
+    resetAuthMode();
+  }
+});
+
+test("需求归属：createRequirement 写 team/owner，listRequirements 按团队过滤，跨团队 404", () => {
+  const env = tempEnv();
+  try {
+    const a = env.repo.createRequirement({ title: "A", rawInput: "x", teamId: "team-a", ownerUserId: "u-a" });
+    assert.equal(a.teamId, "team-a");
+    assert.equal(a.ownerUserId, "u-a");
+    assert.equal(a.owner, "u-a"); // owner 列透出 ownerUserId
+    env.repo.createRequirement({ title: "B", rawInput: "x" });
+    assert.equal(env.repo.listRequirements().length, 2);
+    assert.equal(env.repo.listRequirements("team-a").length, 1);
+    assert.throws(() => env.repo.getRequirement(a.id, "team-b"), (e: any) => e.code === "REQUIREMENT_NOT_FOUND");
+    assert.equal(env.repo.getRequirement(a.id, "team-a").id, a.id);
+  } finally {
+    env.close();
+  }
+});
+
+test("登录：成员被移除后 403 NOT_IN_TEAM（不 500）", async () => {
+  const prev = process.env.DEVFLOW_AUTH;
+  process.env.DEVFLOW_AUTH = "on";
+  resetAuthMode();
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-login-mem-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "m.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const { user } = await register({ username: "alice", password: "password123", displayName: "Alice" }, "", store);
+    store.removeMember("t1", user.id); // 成员被移除，但 user 行仍在
+    await assert.rejects(
+      () => login({ username: "alice", password: "password123" }, "", store),
+      (e: any) => e.code === "NOT_IN_TEAM",
+    );
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.DEVFLOW_AUTH;
+    else process.env.DEVFLOW_AUTH = prev;
+    resetAuthMode();
   }
 });

@@ -183,6 +183,22 @@ export function isRefreshEvent(ev: { type?: string } | null | undefined): boolea
   return !!ev?.type && REFRESH_EVENT_TYPES.has(ev.type);
 }
 
+export const ROLE_LABEL: Record<string, string> = {
+  owner: "所有者",
+  admin: "管理员",
+  member: "成员",
+  viewer: "观察者",
+};
+
+export function RoleBadge({ role }: { role?: string }) {
+  const r = role ?? "viewer";
+  return (
+    <span className={`role-badge role-${r}`} data-role={r}>
+      {ROLE_LABEL[r] ?? r}
+    </span>
+  );
+}
+
 export function actionLabel(action: string): string {
   const map: Record<string, string> = {
     "requirement.create": "创建需求",

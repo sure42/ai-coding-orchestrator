@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { StatusDot, formatTime, isRefreshEvent } from "./ui";
+import { RoleBadge, StatusDot, formatTime, isRefreshEvent } from "./ui";
 
 export interface RequirementSummary {
   id: string;
@@ -20,6 +20,7 @@ const NAV = [
   { href: "/", label: "总览" },
   { href: "/board", label: "看板" },
   { href: "/templates", label: "模板库" },
+  { href: "/team", label: "团队" },
   { href: "/settings", label: "设置" },
 ];
 
@@ -31,20 +32,39 @@ export function AppShell({ children }: { children: ReactNode }) {
     requirements?: number;
     ok?: boolean;
   } | null>(null);
+  const [me, setMe] = useState<{
+    authMode: string;
+    user: { displayName: string; role: string };
+  } | null>(null);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   async function load() {
     try {
-      const [r1, r2] = await Promise.all([
+      const [r1, r2, r3] = await Promise.all([
         fetch("/api/requirements"),
         fetch("/api/health"),
+        fetch("/api/auth/me"),
       ]);
       const list = await r1.json();
       setRequirements(Array.isArray(list) ? (list as RequirementSummary[]) : []);
       setHealth(r2.ok ? await r2.json() : { ok: false });
+      if (r3.status === 401) {
+        window.location.href = "/login";
+        return;
+      }
+      if (r3.ok) setMe(await r3.json());
     } catch {
       /* 本地服务未就绪 */
     }
+  }
+
+  async function logout() {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      /* ignore */
+    }
+    window.location.href = "/login";
   }
 
   useEffect(() => {
@@ -136,6 +156,35 @@ export function AppShell({ children }: { children: ReactNode }) {
               ))
             )}
           </div>
+        </div>
+
+        <div className="sidebar-user">
+          {!me || me.authMode === "off" ? (
+            <span className="user-line">
+              <span className="user-avatar" aria-hidden="true" />
+              <span className="user-main">
+                <span className="user-name">本地用户</span>
+              </span>
+            </span>
+          ) : (
+            <details className="user-menu">
+              <summary className="user-line">
+                <span className="user-avatar" aria-hidden="true" />
+                <span className="user-main">
+                  <span className="user-name">{me.user.displayName}</span>
+                  <RoleBadge role={me.user.role} />
+                </span>
+              </summary>
+              <div className="user-dropdown">
+                <Link href="/team" className="user-dropdown-item">
+                  团队成员
+                </Link>
+                <button type="button" className="user-dropdown-item" onClick={logout}>
+                  退出登录
+                </button>
+              </div>
+            </details>
+          )}
         </div>
 
         <div className="sidebar-foot">

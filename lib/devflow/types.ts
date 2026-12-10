@@ -83,6 +83,8 @@ export interface Requirement {
   owner: string;
   workspaceDir: string;
   repoDir?: string;
+  teamId?: string;
+  ownerUserId?: string;
   createdAt: string;
   updatedAt: string;
 }

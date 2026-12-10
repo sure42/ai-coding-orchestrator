@@ -5,6 +5,7 @@ import { getRepository } from "@/lib/devflow/runtime";
 import { publish } from "@/lib/devflow/events";
 import { withRequirementLock } from "@/lib/devflow/lock";
 import { ArtifactStatus, DevflowError } from "@/lib/devflow/types";
+import { requireRequirementAccess, requireRole } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,6 +16,7 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
+    await requireRequirementAccess(id);
     const stageParam = new URL(req.url).searchParams.get("stage");
     const stage = stageParam == null ? undefined : parseStage(stageParam);
     const repo = await getRepository();
@@ -30,6 +32,8 @@ export async function POST(
 ) {
   try {
     const { id } = await params;
+    await requireRole("member", "admin", "owner");
+    await requireRequirementAccess(id);
     const body = await readJson<{
       stage?: number | string;
       type?: string;

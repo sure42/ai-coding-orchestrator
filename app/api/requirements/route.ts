@@ -5,6 +5,8 @@ import { getRepository } from "@/lib/devflow/runtime";
 import { STAGES } from "@/lib/devflow/stages";
 import { DevflowError } from "@/lib/devflow/types";
 import { publish } from "@/lib/devflow/events";
+import { requireRole, requireUser } from "@/lib/modules/identity/auth";
+import { getAuthMode } from "@/lib/modules/identity/config";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -12,7 +14,8 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     const repo = await getRepository();
-    const list = repo.listRequirements().map((r) => {
+    const teamId = getAuthMode() === "on" ? (await requireUser()).teamId : undefined;
+    const list = repo.listRequirements(teamId).map((r) => {
       const stages = repo.getStages(r.id);
       const current = stages[r.currentStage];
       const pending = repo
@@ -50,6 +53,8 @@ export async function POST(req: Request) {
       autoStart?: boolean;
     }>(req);
     const rawInput = (body.rawInput ?? body.message ?? "").trim();
+    const authOn = getAuthMode() === "on";
+    const user = await requireRole("member", "admin", "owner");
     const title = (body.title ?? rawInput).trim();
     if (!rawInput) throw new DevflowError("需求原文不能为空", 400, "RAW_INPUT_REQUIRED");
 
@@ -58,6 +63,8 @@ export async function POST(req: Request) {
       title: title.slice(0, 80),
       rawInput,
       repoDir: body.repoDir?.trim() || undefined,
+      teamId: authOn ? user.teamId : undefined,
+      ownerUserId: authOn ? user.id : undefined,
     });
 
     if (body.autoStart !== false) {

@@ -5,6 +5,7 @@ import { errorResponse, parseStage, readJson } from "@/lib/devflow/http";
 import { getVerificationService, jobSummary } from "@/lib/modules/verification/service";
 import { abortRun } from "@/lib/devflow/runRegistry";
 import { DevflowError } from "@/lib/devflow/types";
+import { requireRequirementAccess, requireRole } from "@/lib/modules/identity/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,6 +16,7 @@ export async function GET(
 ) {
   try {
     const { id } = await params;
+    await requireRequirementAccess(id);
     const service = await getVerificationService();
     const url = new URL(req.url);
     const stageParam = url.searchParams.get("stage");
@@ -31,6 +33,8 @@ export async function POST(
 ) {
   try {
     const { id } = await params;
+    await requireRole("member", "admin", "owner");
+    await requireRequirementAccess(id);
     const body = await readJson<{ stage?: number | string; commandKey?: string }>(req);
     if (body == null) {
       throw new DevflowError("请求体不能为空", 400, "BAD_JSON");
