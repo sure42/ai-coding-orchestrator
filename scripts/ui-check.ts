@@ -2,11 +2,12 @@
 // 用法：BASE_URL=http://127.0.0.1:3100 REQ_ID=<id> pnpm exec tsx scripts/ui-check.ts
 import { chromium } from "playwright-core";
 import * as path from "node:path";
+import * as os from "node:os";
 import { mkdirSync } from "node:fs";
 
 const BASE = process.env.BASE_URL ?? "http://localhost:3100";
 const REQ_ID = process.env.REQ_ID ?? "";
-const OUT = process.env.OUT_DIR ?? path.join(process.env.TEMP ?? ".", "devflow-ui");
+const OUT = process.env.OUT_DIR ?? path.join(os.tmpdir(), "devflow-ui");
 const EDGE =
   process.env.EDGE_BIN ??
   "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
@@ -48,12 +49,33 @@ async function main() {
       if (tab === "脑图") {
         const stillInline = await page.locator(".node-panel").count();
         if (stillInline) throw new Error("图下方仍存在 node-panel");
-        await page.locator(".rf-node").first().click({ force: true });
-        await page.locator(".node-drawer").waitFor({ timeout: 10000 });
-        await page.screenshot({ path: path.join(OUT, "req-drawer.png") });
-        console.log("✓ req-drawer");
-        await page.getByRole("button", { name: "关闭节点详情" }).click();
-        await page.locator(".node-drawer").waitFor({ state: "detached" });
+        await page.locator(".graph-canvas").waitFor({ timeout: 10000 });
+
+        // 打开运行/intent 节点，覆盖全部节点类型映射
+        const showAll = page.locator(".graph-toolbar input[type=checkbox]");
+        if ((await showAll.count()) > 0) await showAll.check();
+        await page.waitForTimeout(600);
+
+        const kinds = ["artifact", "agent_run", "ac", "requirement"];
+        for (const kind of kinds) {
+          const node = page.locator(`.rf-node.rf-kind-${kind}`).first();
+          if ((await node.count()) === 0) {
+            console.log(`· 跳过 ${kind}（当前图无该类型节点）`);
+            continue;
+          }
+          await node.click({ force: true });
+          await page.locator(".node-drawer").waitFor({ timeout: 10000 });
+          const title = (await page.locator(".node-drawer-title").innerText()).trim();
+          if (!title) throw new Error(`${kind} 抽屉标题为空`);
+          const sections = await page.locator(".node-drawer .drawer-section").count();
+          if (sections === 0) throw new Error(`${kind} 抽屉没有分区`);
+          await page.screenshot({
+            path: path.join(OUT, `req-drawer-${kind}.png`),
+          });
+          console.log(`✓ req-drawer-${kind}`);
+          await page.getByRole("button", { name: "关闭节点详情" }).click();
+          await page.locator(".node-drawer").waitFor({ state: "detached" });
+        }
       }
       await page.screenshot({ path: path.join(OUT, `${name}.png`) });
       console.log(`✓ ${name}`);
