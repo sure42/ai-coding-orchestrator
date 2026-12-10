@@ -1,59 +1,56 @@
-// app/api/requirements/[id]/route.ts
-// GET：单个需求详情（消息历史 + 需求记录 + 结构化模型）
-import { FileStorage } from "@/lib/storage/fileStorage";
+// GET /api/requirements/[id] — 需求详情（阶段/产物/卡点/运行/审计）
+// PUT /api/requirements/[id] — 改绑代码库 / 标题 / 状态
+import { errorResponse, readJson } from "@/lib/devflow/http";
+import { getRepository } from "@/lib/devflow/runtime";
+import { withRequirementLock } from "@/lib/devflow/lock";
+import { STAGES } from "@/lib/devflow/stages";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 export async function GET(
   _req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const { id } = await params;
-  const storage = new FileStorage();
-  const meta = await storage.getRequirement(id);
-  if (!meta) {
-    return Response.json({ error: "需求不存在" }, { status: 404 });
+  try {
+    const { id } = await params;
+    const repo = await getRepository();
+    const requirement = repo.getRequirement(id);
+    return Response.json({
+      requirement,
+      stageDefs: STAGES,
+      stages: repo.getStages(id),
+      artifacts: repo.listArtifacts(id),
+      checkpoints: repo.listCheckpoints(id),
+      agentRuns: repo.listAgentRuns(id),
+      audit: repo.listAudit(id, 100),
+    });
+  } catch (e) {
+    return errorResponse(e);
   }
-
-  const [messages, recordMd, recordJsonRaw] = await Promise.all([
-    storage.getMessages(id),
-    storage.readDoc(id, "需求记录.md"),
-    storage.readDoc(id, "record.json"),
-  ]);
-
-  let recordJson = null;
-  if (recordJsonRaw) {
-    try {
-      recordJson = JSON.parse(recordJsonRaw);
-    } catch {
-      recordJson = null;
-    }
-  }
-
-  return Response.json({
-    id: meta.id,
-    title: meta.title,
-    dir: meta.dir,
-    repoDir: meta.repoDir ?? null,
-    createdAt: meta.createdAt,
-    updatedAt: meta.updatedAt,
-    messages,
-    record: recordMd,
-    recordJson,
-  });
 }
 
-// PUT：更新需求元信息（绑定/改绑代码库目录 repoDir）
 export async function PUT(
   req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const { id } = await params;
-  const body = await req.json();
-  const storage = new FileStorage();
-  const meta = await storage.updateRequirement(id, {
-    repoDir: body.repoDir ? String(body.repoDir).trim() : undefined,
-  });
-  if (!meta) {
-    return Response.json({ error: "需求不存在" }, { status: 404 });
+  try {
+    const { id } = await params;
+    const body = await readJson<{
+      title?: string;
+      repoDir?: string | null;
+      status?: string;
+    }>(req);
+    const repo = await getRepository();
+    const requirement = await withRequirementLock(id, async () =>
+      repo.updateRequirement(id, {
+        title: body.title,
+        repoDir: body.repoDir,
+        status: body.status,
+      }),
+    );
+    return Response.json(requirement);
+  } catch (e) {
+    return errorResponse(e);
   }
-  return Response.json(meta);
 }

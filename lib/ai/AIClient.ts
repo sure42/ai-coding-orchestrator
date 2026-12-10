@@ -11,19 +11,28 @@ export interface AIMessage {
 export type AIEvent =
   | { type: "assistant"; content: string }
   | { type: "result"; content: string }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string }
+  | { type: "raw"; payload: unknown };
 
 export interface SendOptions {
   /** true = 恢复已有会话（--resume），false = 新建会话（--session-id）。默认 false */
   resume?: boolean;
   /** 绑定的业务代码库目录（--add-dir），实现/验收/Review 角色读代码用 */
   addDir?: string;
+  /** 子进程工作目录（默认继承当前进程） */
+  cwd?: string;
+  /** 禁止的工具/命令模式（透传 --disallowedTools，best-effort denylist） */
+  disallowedTools?: string[];
+  /** Claude Code 可执行文件；缺省读 CC_BIN 环境变量 */
+  bin?: string;
+  /** 中止信号；触发时杀掉子进程 */
+  signal?: AbortSignal;
   /**
    * 权限模式：
    * read = 只读（验收/Review，--allowedTools Read Glob Grep）
    * write = 可改代码 + 跑验证（实现角色，--permission-mode acceptEdits）
    */
-  permission?: "read" | "write";
+  permission?: "none" | "read" | "write";
 }
 
 export interface AIClient {

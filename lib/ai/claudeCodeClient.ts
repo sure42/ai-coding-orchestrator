@@ -3,12 +3,12 @@
 // 拉起 Claude Code 子进程，给输入（-p prompt）、监听输出（--output-format stream-json）。
 // 每个角色 = 一个独立 --session-id 会话，上下文天然隔离。
 
-import { spawn } from "node:child_process";
+import { spawn } from "cross-spawn";
 import { createInterface } from "node:readline";
 import { AIClient, AIEvent, AIMessage, SendOptions } from "./AIClient";
 
-// CC 可执行文件，默认 claude。若本机安装名不同（如 fs），用环境变量 CC_BIN 指定。
-const CC_BIN = process.env.CC_BIN ?? "claude";
+// CC 可执行文件优先级：调用方传入 bin > 环境变量 CC_BIN > claude。
+// Windows 下 cross-spawn 会解析 npm 的 .cmd shim。
 
 export class ClaudeCodeClient implements AIClient {
   async *send(
@@ -29,15 +29,19 @@ export class ClaudeCodeClient implements AIClient {
       ? ["--resume", sessionId]
       : ["--session-id", sessionId];
 
+    // 用 stream-json 从 stdin 喂消息，避免长 prompt（变更集/上下文）撞 Windows 命令行长度上限
+    // Windows .cmd shim 经 cmd.exe 启动时参数不能含换行；系统提示词压成单行，正文仍经 stdin
+    const safeSystemPrompt = systemPrompt.replace(/[\r\n]+/g, " ").trim();
     const args = [
       "-p",
-      lastUser.content,
+      "--input-format",
+      "stream-json",
       "--output-format",
       "stream-json",
       "--verbose",
       "--bare", // 跳过 hooks / CLAUDE.md 自动发现，保证角色上下文干净
       "--system-prompt",
-      systemPrompt,
+      safeSystemPrompt,
       ...sessionArgs,
     ];
 
@@ -45,23 +49,42 @@ export class ClaudeCodeClient implements AIClient {
     if (opts.addDir) {
       args.push("--add-dir", opts.addDir);
     }
-    // 权限模式：read 只读；write 可改代码 + 跑验证
+    // 权限模式：none 禁用工具；read 只读；write 可改代码 + 跑验证。
+    // 显式传 --permission-mode / --tools，避免继承本机 bypassPermissions 配置。
     if (opts.permission === "read") {
-      args.push("--allowedTools", "Read Glob Grep");
+      args.push(
+        "--permission-mode",
+        "plan",
+        "--tools",
+        "Read,Glob,Grep",
+        "--allowedTools",
+        "Read Glob Grep",
+      );
     } else if (opts.permission === "write") {
       args.push(
         "--permission-mode",
         "acceptEdits",
+        "--tools",
+        "Read,Glob,Grep,Edit,Write,Bash",
         "--allowedTools",
         "Read Glob Grep Edit Write Bash",
       );
+    } else {
+      args.push("--permission-mode", "plan", "--tools", "");
+    }
+    // 危险命令 best-effort denylist（不是沙箱；CC 权限规则语法可能随版本变化）
+    if (opts.disallowedTools?.length) {
+      args.push("--disallowedTools", opts.disallowedTools.join(","));
     }
 
+    let stderr = "";
     let child;
     try {
-      // CC_BIN 为运行时环境变量，路径无法静态分析，忽略 Turbopack 全量 trace（本地运行不需要打包依赖）
-      child = spawn(/*turbopackIgnore: true*/ CC_BIN, args, {
+      const bin = opts.bin ?? process.env.CC_BIN ?? "claude";
+      // CC 可执行文件为运行时配置，路径无法静态分析，忽略 Turbopack 全量 trace（本地运行不需要打包依赖）
+      child = spawn(/*turbopackIgnore: true*/ bin, args, {
         windowsHide: true,
+        cwd: opts.cwd,
       });
     } catch (err) {
       yield {
@@ -69,6 +92,51 @@ export class ClaudeCodeClient implements AIClient {
         message: `无法启动 CC 子进程: ${(err as Error).message}`,
       };
       return;
+    }
+
+    // spawn 的 ENOENT 是异步 error 事件；等 spawn/error 再继续，避免 unhandled error
+    const spawnFailure = await new Promise<string | null>((resolve) => {
+      child!.once("spawn", () => resolve(null));
+      child!.once("error", (err: Error) => resolve(err.message));
+    });
+    if (spawnFailure) {
+      yield {
+        type: "error",
+        message: `无法启动 CC 子进程: ${spawnFailure}（检查 CC_BIN）`,
+      };
+      return;
+    }
+    child.on("error", (err: Error) => {
+      stderr += err.message;
+    });
+
+    const onAbort = () => {
+      try {
+        child!.kill();
+      } catch {
+        /* ignore */
+      }
+    };
+    if (opts.signal?.aborted) onAbort();
+    else opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    // 写入一条 user 消息后关闭 stdin；CC 在 EOF 后返回 result
+    try {
+      child.stdin?.on("error", () => {
+        /* EPIPE：进程已退出，由 stdout/超时分支处理 */
+      });
+      child.stdin?.write(
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: lastUser.content }],
+          },
+        }) + "\n",
+      );
+      child.stdin?.end();
+    } catch {
+      /* 交给退出码/超时处理 */
     }
 
     // 超时保护：CC 写代码/跑验证可能较久，超时则杀掉进程（CC_TIMEOUT_MS 可配置，默认 10 分钟）
@@ -84,9 +152,8 @@ export class ClaudeCodeClient implements AIClient {
     }, TIMEOUT_MS);
     timer.unref?.();
 
-    const rl = createInterface({ input: child.stdout });
+    const rl = createInterface({ input: child.stdout! });
     let gotResult = false;
-    let stderr = "";
 
     child.stderr?.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
@@ -102,6 +169,8 @@ export class ClaudeCodeClient implements AIClient {
         continue; // 非 JSON 行（如 hook 原始输出）跳过
       }
 
+      yield { type: "raw", payload: ev };
+
       if (ev.type === "assistant") {
         const text = extractText(ev);
         if (text) yield { type: "assistant", content: text };
@@ -114,8 +183,13 @@ export class ClaudeCodeClient implements AIClient {
     }
 
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
 
     if (!gotResult) {
+      if (opts.signal?.aborted) {
+        yield { type: "error", message: "运行已中止" };
+        return;
+      }
       const detail = timedOut
         ? `超时（${Math.round(TIMEOUT_MS / 1000)}s），已终止本次调用，可稍后重试`
         : stderr.trim() || `退出码 ${child.exitCode ?? "未知"}`;

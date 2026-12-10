@@ -1,0 +1,11 @@
+{
+  "adapter": "mock",
+  "implementMode": "intent-loop",
+  "intentMaxAttempts": 2,
+  "reviewConcurrency": 3,
+  "fixRounds": 3,
+  "changesetMaxBytes": 204800,
+  "ccBin": "claude",
+  "dbPath": "./data/devflow.db",
+  "workspaceRoot": "./workspace"
+}

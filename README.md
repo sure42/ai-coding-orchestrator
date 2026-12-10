@@ -1,177 +1,225 @@
-# AI Coding Orchestrator
+# 研发流程控制台（devflow）
 
-多角色 AI 协作工具。把「AI Coding 标准化流程」产品化：用户以一句话需求为起点，管理者调度多个 AI 角色协作完成研发流程，关键产出（桩）强制落盘，每个阶段有明确卡点。
+把材料包的九阶段研发流程，做成一个**状态外置 + 图谱可视化 + 人在卡点签字**的本地系统。
 
-核心命题：**聊天框是表象，桩（stakes）和卡点（checkpoints）才是实质。**
+一个需求 = 一个流程实例。阶段产物结构化落盘，卡点未通过不能进入下一阶段；AI 负责按阶段执行，系统负责卡点、留痕和判据。聊天框是表象，桩和卡点才是实质。
 
-## 定位
+设计依据：
 
-- **管理者是唯一中枢**：调度角色、监督桩落盘、把用户自然语言输入规整为标准格式、路由插话
-- **角色 = 独立 Claude Code 会话**：每个角色一个 `--session-id`，上下文天然隔离，角色间不直接通信，桩是唯一持久媒介
-- **桩 = requirement-tracker 体系**：`需求记录.md` + `部署变更清单.md` 按角色分章节落盘
-- **总览总结**：所有角色输出由 AI 生成【总览】可理解总结，角色窗口显示完整版
-- **自动修复**：对抗验证发现中/高危问题 → 自动让实现角色修复（默认 3 轮，`fixRounds` 可配置），3 轮后仍有问题交用户确认
+- `docs/superpowers/specs/2026-12-06-ai-devflow-design.md` — 九阶段控制台
+- `docs/superpowers/specs/2026-12-07-artex-borrowing-design.md` — 借鉴 ARTEX 的契约 / 变更集 / 图 / intent 循环 / 并行审查
 
-## 角色
+## 九阶段
 
-内置角色（**可在编排配置中自定义/新增角色及权限**）：
+| 阶段 | 名称 | 主要产物 | 人工卡点 |
+|---|---|---|---|
+| 0 | 需求理解 | 需求理解（场景 / 做什么 / 不做什么 / 口径缺口） | 确认理解 |
+| 1 | 澄清 + AC 初稿 | 功能点描述 + AC 四类 | —（产出后自动推进） |
+| 2 | 现状分析 + 影响面 | 影响面清单 + 回归范围并入 AC | **确认 AC** |
+| 3 | 实现 + 自测 | 任务拆解、自测报告、changeset | **确认自测** |
+| 4 | 对抗验证 | 缺陷清单、Review 清单 | 判缺陷真伪 |
+| 5 | 门禁 | AC / 冒烟 / 回归三项结果 | **全绿才放行** |
+| 6 | 人工验证 | 人工验证清单（勾选栏只能人填） | **全勾且无未处置项** |
+| 7 | 提测与准出 | 提测材料、准出结论 | **收到测试准出** |
+| 8 | 上车 | 合并核对、SQL 合规、部署变更清单 | **代码已合并 + SQL 合规** |
 
-| 角色 | 权限 | 职责 |
-|------|------|------|
-| 产品角色 | none（纯对话） | 需求澄清（≤3 问/轮）、出 AC 草案、停等确认 |
-| 实现角色 | write（可改代码 + 跑验证） | 读 AC 在绑定代码库写代码 + 自测 |
-| 验收角色 | read | 逐条核对 AC，出验收清单 |
-| Review | read | 代码质量审查，出问题清单 |
-| DBA | read | 数据库变更评估 |
+硬规则（系统强制）：
 
-权限：`none`=纯对话不绑代码库 / `read`=只读+绑代码库 / `write`=可改码+跑验证。对抗角色顺序、自动修复轮次、卡点位置均可配置（见[编排配置](#编排配置configorchestratorjson)）。
+- 不能跳阶段：`stageN+1` 只能在本阶段 `approved / skipped` 后进入。
+- 卡点未通过，阶段不能 approved；`changes_requested` 退回 `in_progress`。
+- `Artifact.status = confirmed` 后不可修改，只能生成 vN+1，旧版自动 `superseded`。
+- 跳过阶段必须填写理由，写审计。
+- 阶段 5 必须记录 AC / 冒烟 / 回归三项 + 「回归是否用最终代码复核」。
+- 阶段 6 清单未全勾 / 有未处置项 → 不能推进；系统不代填勾选。清单正文仍有 `[ ]` 时，勾选「全部勾选」也会被接口拒绝。
+- 阶段 7 必须有明确准出结论；阶段 8 必须代码已合并 + SQL 合规。
 
 ## 架构
 
 ```
-┌─────────────────────────────────────────────────┐
-│  UI（Next.js App Router + SSE 流式）            │
-│   侧边栏（代码库区 + 需求列表） / 总览 / 角色窗口 │
-└──────────────────────┬──────────────────────────┘
-                       │ 统一输入（永远发给管理者）
-┌──────────────────────▼──────────────────────────┐
-│  Manager（stage 驱动状态机：澄清→…→卡点→对抗→完成）│
-└───────┬────────────────────────────┬────────────┘
-        │ talkToRole                  │ 桩读写
-┌───────▼───────┐            ┌────────▼──────────┐
-│ AIClient      │            │ Storage           │
-│ ClaudeCodeClient│          │ FileStorage       │
-│ (CC 子进程)    │            │ (docs 落盘)       │
-└───────┬───────┘            └────────┬──────────┘
-        │ --session-id / --resume     │ docs/<月>/<需求>/
-        │ --add-dir 绑定代码库         │   需求记录.md
-        │ --permission-mode           │   部署变更清单.md
-        ▼                             ▼
-   Claude Code headless            本地文件系统
+浏览器（Next.js App Router / React 19 / React Flow）
+        │ REST + SSE
+        ▼
+Next.js Route Handlers（Node runtime）
+        ├── DevflowEngine：阶段执行 / intent 循环 / 并行审查 / 自动修复
+        ├── Repository：Requirement / Stage / Artifact / Checkpoint / AgentRun / Graph / Audit
+        ├── SQLite（node:sqlite）+ Markdown 镜像
+        └── AgentAdapter
+              ├── MockAdapter（演示 / 自测，不耗额度）
+              └── ClaudeCliAdapter（Claude Code headless，stream-json）
 ```
 
-- **AI 调用层**：不是 API SDK，而是直接拉起 Claude Code headless 子进程，给输入、监听 stream-json 输出。每个角色一个独立会话
-- **存储层**：桩文档 + 消息落盘到 `docs/<月份>/<需求名>/`，团队可复制流程
+- **SQLite 为源**：查询、状态机、图谱、审计都以数据库为准。
+- **Markdown 为镜像**：每个需求在 `workspace/<YYYY-MM>/<需求名>/` 下同步 `需求记录.md`、`部署变更清单.md`、`人工验证清单.md`、`artifacts/`、`changeset.diff`。
+- **角色隔离**：每次 Agent 运行独立上下文；阶段口令 + 产物上下文 + 相关子图 + 变更集由管理者注入。
+- **程序独占写权**：节点 ID、状态迁移、去重、边关系由 Repository 完成；角色只提交 ` ```result ` JSON 契约。
+- **单写者**：同一需求的写操作进程内串行。
+- **变更集作为事实**：实现完成后采集 `git status --porcelain` + `git diff HEAD` + `--stat`，写 `changeset.diff` 并注入审查 prompt。
 
 ## 运行
 
 ### 前置条件
 
-- Node.js 18.18+（实测 22）
+- Node.js 22+（实测 24.15，`node:sqlite` 内置）
 - pnpm 11+
-- 本机已安装 Claude Code（可执行文件名因安装而异，用 `CC_BIN` 指定）
+- 可选：本机 Claude Code（`CC_BIN` 指定可执行文件，`ANTHROPIC_API_KEY` 已配置）
 
-### 安装
+### 安装与启动
 
 ```bash
 pnpm install
+cp .env.example .env.local   # 按需修改
+pnpm dev                     # http://localhost:3000
+```
+
+生产：
+
+```bash
+pnpm build
+pnpm start
 ```
 
 ### 配置
 
-复制 `.env.example` 为 `.env.local` 并按需修改：
+环境变量（优先级高于 `config/devflow.json`）：
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `CC_BIN` | Claude Code 可执行文件路径 | `claude` |
-| `CC_TIMEOUT_MS` | CC 子进程超时（毫秒） | 600000（10 分钟） |
-| `STORAGE_ROOT` | 桩文档根目录 | `./docs` |
-| `PORT` | 服务端口 | 3000 |
+| `DEVFLOW_DB` | SQLite 路径 | `./data/devflow.db` |
+| `WORKSPACE_ROOT` | Markdown 镜像 / 变更集根目录 | `./workspace` |
+| `AGENT_ADAPTER` | `mock` / `claude-cli` | `mock` |
+| `CC_BIN` | Claude Code 可执行文件 | `claude` |
+| `CC_TIMEOUT_MS` | CC 子进程超时 | `600000` |
+| `PORT` | 服务端口 | `3000` |
 
-### 启动
-
-```bash
-pnpm dev        # 开发（http://localhost:3000）
-pnpm build      # 构建
-pnpm start      # 生产运行
-```
-
-### 编排配置（config/orchestrator.json）
-
-角色、提示词、消息模板、流程全部可配置，改完**无需改代码**（侧边栏「⚙ 编排配置」可视化编辑，或直接改文件）：
+`config/devflow.json` 可调（设置页可视化编辑；`config/devflow.example.json` 为样例）：
 
 ```json
 {
-  "roles": {
-    "product":  { "systemPrompt": "…", "permission": "none" },
-    "implementer": { "systemPrompt": "…", "permission": "write" },
-    "security_review": { "systemPrompt": "…", "permission": "read" }
-  },
-  "templates": { "new_requirement": "…", "review_verifier": "…", "auto_fix": "…" },
-  "flow": {
-    "fixRounds": 3,
-    "stages": [
-      { "id": "clarify", "type": "role", "role": "product", "until": "ac", "enter": "new_requirement" },
-      { "id": "confirm-ac", "type": "checkpoint", "editRole": "product", "prompt": "prompt_confirm_ac", "editPrompt": "ac_modify" },
-      { "id": "implement", "type": "role", "role": "implementer", "until": "selfTest", "enter": "implement_start" },
-      { "id": "confirm-selftest", "type": "checkpoint", "editRole": "implementer", "prompt": "prompt_confirm_selftest", "editPrompt": "fix_self_test" },
-      { "id": "review", "type": "review", "roles": ["verifier", "reviewer", "dba", "security_review"], "autofix": { "role": "implementer", "goto": "confirm-selftest" } },
-      { "id": "confirm-verdict", "type": "checkpoint", "editRole": "implementer", "prompt": "prompt_confirm_verdict", "editPrompt": "fix_from_verdict" },
-      { "id": "done", "type": "done" }
-    ]
-  }
+  "adapter": "mock",
+  "implementMode": "intent-loop",
+  "intentMaxAttempts": 2,
+  "reviewConcurrency": 3,
+  "fixRounds": 3,
+  "changesetMaxBytes": 204800,
+  "ccBin": "claude",
+  "dbPath": "./data/devflow.db",
+  "workspaceRoot": "./workspace"
 }
 ```
 
-**角色（可新增自定义）**：
+- `implementMode: "intent-loop"`：一条 AC 一个 intent，一次调用只做一个；`"single"` 为一次调用完成实现+自测。
+- `fixRounds`：阶段 4 发现中/高危问题后自动让实现角色修复的轮次上限。
+- `changesetMaxBytes`：变更集写入 prompt / `changeset.diff` 的截断上限。
 
-| 项 | 说明 |
-|----|------|
-| `roles.<name>.systemPrompt` | 角色 system prompt（传给 CC 的 `--system-prompt`） |
-| `roles.<name>.permission` | `none`=纯对话不绑代码库 / `read`=只读+绑代码库 / `write`=可改码+跑验证 |
+## 界面
 
-**流程阶段（`flow.stages`，顺序执行，可任意增删/排序）**：
+- `/` 总览：新建需求、待签字队列、活动流、全部需求账本。
+- `/requirements/[id]` 需求详情：九阶段轨道、概览/产物/脑图/运行四个标签页；卡点签字、手工导入产物、复制阶段口令、绑定代码库、导出 JSON。
+- `/board` 看板：按阶段分列，只读。
+- `/templates` 模板库：九阶段口令 + 角色 system prompt，编辑后版本递增、立即生效。
+- `/settings` 设置：适配器、CC_BIN、路径、intent/修复/并发参数。
 
-| type | 语义 |
-|------|------|
-| `role` | 拉起单角色对话；`until: ac`（出 AC 推进）/ `until: selfTest`（出自测推进）/ 无 until（用户确认推进）；`enter` 可选：进入该阶段自动给角色发首轮消息的模板 key（无则等用户发消息） |
-| `review` | 串行拉起 `roles` 数组对抗；`autofix` 可选：发现中高危自动让 role 修复后跳 `goto` 阶段重新确认 |
-| `checkpoint` | **人工确认节点**：可插在任何位置，停住强制等人工确认；给修改意见时原地转 `editRole` 角色改 |
-| `done` | 流程结束 |
-
-`templates.*` 为管理者拼给角色的指令 / 卡点提示，`{var}` 占位在发送时替换。删掉 `config/orchestrator.json` 即回退内置默认。
-
-### 使用流程
-
-1. **添加代码库**（可选）：侧边栏「代码库」区添加业务代码库绝对路径
-2. **新建需求**：输入一句话需求（会自动绑定选中的代码库），发送
-3. **澄清**：产品角色反问澄清，回答后继续，直到出 AC 草案 → 卡点确认
-4. **实现**：确认 AC 后，实现角色读 AC 改代码 + 自测
-5. **对抗**：验收/Review/DBA 逐项审查，发现中/高危自动进入修复循环（限 3 轮）
-6. **完成**：所有卡点通过，需求记录与部署变更清单落盘
-
-## 目录结构
+## API
 
 ```
-app/
-  page.tsx              # 三层界面（侧边栏/总览/角色窗口）+ SSE + 编排配置弹窗
-  api/
-    chat/route.ts       # 对话入口（SSE 流式）
-    requirements/       # 需求列表/详情/改绑
-    codebases/          # 全局代码库管理
-    orchestrator/       # 编排配置读写（编辑器用）
-lib/
-  ai/
-    AIClient.ts         # AI 调用抽象
-    claudeCodeClient.ts # Claude Code 子进程实现
-  storage/
-    Storage.ts          # 桩存储抽象
-    fileStorage.ts      # 本地文件实现
-  manager/
-    stateMachine.ts     # 管理者状态机（核心，配置驱动）
-    docBuilder.ts       # 需求记录.md 渲染
-  config/
-    orchestrator.ts     # 编排配置：内置默认/加载合并/模板渲染/保存
-  roles/                # 各角色输出解析（提示词在 config/orchestrator.json）
-config/
-  orchestrator.json     # 编排配置（角色提示词/消息模板/流程，可编辑）
-docs/                   # 桩文档（需求记录/部署变更清单）
+GET    /api/requirements
+POST   /api/requirements
+GET    /api/requirements/:id
+PUT    /api/requirements/:id
+POST   /api/requirements/:id/stages/:stage/enter
+POST   /api/requirements/:id/stages/:stage/skip
+POST   /api/requirements/:id/stages/:stage/checkpoint
+GET    /api/requirements/:id/artifacts
+POST   /api/requirements/:id/artifacts
+GET    /api/requirements/:id/artifacts/:artifactId
+PATCH  /api/requirements/:id/artifacts/:artifactId
+POST   /api/requirements/:id/artifacts/:artifactId/confirm
+POST   /api/requirements/:id/agent-runs        (SSE)
+GET    /api/requirements/:id/agent-runs
+POST   /api/requirements/:id/agent-runs/:runId/abort
+GET    /api/requirements/:id/graph
+POST   /api/requirements/:id/graph/rebuild
+GET    /api/requirements/:id/prompt
+GET    /api/requirements/:id/changeset
+GET    /api/requirements/:id/export
+GET    /api/templates
+PUT    /api/templates
+POST   /api/templates/reset
+GET    /api/settings
+PUT    /api/settings
+GET    /api/events                               (SSE)
+GET    /api/activity
+GET    /api/health
 ```
 
-## 技术栈
+## 契约与图
 
-Next.js 16（App Router）· React 19 · TypeScript 7 · pnpm 11 · react-markdown 10 · remark-gfm 4
+角色输出末尾附一个 ` ```result ` JSON 块：
 
-## 相关
+````text
+```result
+{
+  "type": "implementer",
+  "overview": "完成了 AC1 的实现与自测",
+  "artifacts": [{ "type": "self_test_report", "content": "..." }],
+  "nodes": [
+    {
+      "type": "fact",
+      "title": "AC1 已实现",
+      "body": "新增登录失败计数与锁定逻辑",
+      "evidence": [
+        { "file": "src/auth/login.ts", "line": 42, "command": "pnpm test auth", "result": "6 passed" }
+      ]
+    }
+  ]
+}
+```
+````
 
-- 「AI Coding 标准化流程」文档见 mss-server 仓库：`AI Coding 标准化流程.md`
+- 解析最后一个 ` ```result ` 块；失败回退 Markdown 并追加 `parse_error` 节点，**不阻断流程**。
+- 节点类型：`ac / intent / fact / finding / hint / decision / parse_error`；角色允许的节点类型由程序校验。
+- 事实与发现追加式写入；推翻用 `supersedes` 新增一条。intent / ac 允许状态迁移。
+- 图节点由核心实体（需求/阶段/产物/卡点/运行）派生，加上契约节点；边包括 `CONTAINS / PRODUCES / APPROVES / BLOCKS / RUNS / addresses / produced_by / derived_from / supersedes`。
+
+## 旧数据导入
+
+旧编排台的需求记录（`docs/<YYYY-MM>/<需求>/meta.json + record.json`）可通过：
+
+```bash
+pnpm import-legacy           # 写入新控制台
+pnpm import-legacy -- --dry-run
+```
+
+已导入目录会写 `.devflow-imported.json`，重复执行不会重复导入；原目录保留只读。
+
+## 自测
+
+```bash
+pnpm test        # 状态机 / 产物版本 / 契约 / 图 / 变更集 / 双写 / Mock 0→8 全链路
+pnpm typecheck
+pnpm build
+```
+
+`scripts/test-devflow.ts` 使用临时 SQLite + 临时工作区，不消耗 Claude Code 额度，不污染 `data/` 与 `workspace/`。
+
+可选冒烟（需要先启动服务）：
+
+```bash
+BASE_URL=http://127.0.0.1:3000 pnpm exec tsx scripts/smoke-api.ts   # API 0→8
+BASE_URL=http://127.0.0.1:3000 REQ_ID=<id> pnpm exec tsx scripts/ui-check.ts  # 本机 Edge headless 截图 + console 错误
+pnpm exec tsx scripts/probe-claude.ts   # 真实 CC 最小探针（消耗少量额度）
+```
+
+`ui-check.ts` 默认使用 Windows Edge 路径，可用 `EDGE_BIN` 覆盖，截图输出到 `%TEMP%\devflow-ui`。
+
+## 安全与限制
+
+- 仅本地使用：建议只监听 `127.0.0.1`，MVP 无账号体系、无 CSRF 防护。不要把 dev/server 绑定到 `0.0.0.0` 或公网——任何能访问端口的人都能以写角色对绑定仓库执行 Edit/Bash。
+- Mock 适配器不调用外部模型；Claude CLI 适配器按角色权限传 `--allowedTools`（只读角色无 Bash）与 `--add-dir`。
+- 写角色额外传 best-effort `--disallowedTools` denylist（`rm -rf` / `git push` / `curl | sh` 等）。这不是沙箱，不能替代人工复核。
+- 角色权限显式传 `--permission-mode` / `--tools`：产品角色禁用工具，只读角色只能 Read/Glob/Grep，写角色才允许 Edit/Write/Bash，避免继承本机 `bypassPermissions`。
+- 运行中可在「运行」页中止；服务重启时遗留的 running 运行会标为 failed。
+- API key 只走环境变量，不入库、不进前端。
+- MVP 假设单进程、单用户；进程内锁不跨实例。
+- 阶段 5/7/8 的外部系统（测试准出、GitLab MR、SQL bundle）只做记录与校验字段，不自动对接。
+- 门禁的冒烟/回归结果由 Agent 产出 + 人工确认；不内置任意脚本执行器。
