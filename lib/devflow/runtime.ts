@@ -14,6 +14,8 @@ import { resetVerificationService } from "../modules/verification/service";
 import { bootstrapIdentity } from "../modules/identity/schema";
 import { getAuthMode } from "../modules/identity/config";
 import { resetIdentityService } from "../modules/identity/auth";
+import { resetOpsService } from "../modules/ops/service";
+import { resetOpsScheduler } from "../modules/ops/scheduler";
 
 let repo: Repository | null = null;
 let engine: DevflowEngine | null = null;
@@ -57,6 +59,9 @@ export function resetRuntime(): void {
   resetVerificationService();
   // 身份服务单例同样包装了将要关闭的 DatabaseSync，须在关闭 repo 前清空
   resetIdentityService();
+  // 先停调度器（其回调闭包引用旧 service/store），再清 service 单例，最后关数据库
+  resetOpsScheduler();
+  resetOpsService();
   repo?.close();
   repo = null;
   engine = null;

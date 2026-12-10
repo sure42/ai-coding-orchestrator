@@ -144,3 +144,130 @@ export interface VerificationStore {
   setJobStatus(requirementId: string, jobId: string, patch: JobStatusPatch): VerificationJob;
   setJobEvidence(requirementId: string, jobId: string, evidence: JobEvidence): VerificationJob;
 }
+
+// ===== Ops（运维：服务器纳管 / HTTP 健康检查 / 告警）=====
+
+export type CheckStatus = "up" | "down" | "timeout";
+
+export interface CheckResult {
+  status: CheckStatus;
+  httpStatus: number | null;
+  latencyMs: number | null;
+  error?: string;
+}
+
+export interface ServerChecker {
+  check(s: Server): Promise<CheckResult>;
+}
+
+export interface Server {
+  id: string;
+  teamId: string;
+  name: string;
+  baseUrl: string;
+  healthPath: string;
+  environment?: string;
+  tags: string[];
+  enabled: boolean;
+  intervalSec: number;
+  timeoutMs: number;
+  expectedStatus: number;
+  latencyWarnMs: number | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  /** 联表注入（最新一次检查），无检查时为 null */
+  lastStatus: CheckStatus | null;
+  lastLatencyMs: number | null;
+  lastCheckedAt: string | null;
+}
+
+export interface ServerCheck {
+  id: string;
+  serverId: string;
+  status: CheckStatus;
+  httpStatus: number | null;
+  latencyMs: number | null;
+  error?: string;
+  checkedAt: string;
+}
+
+export type AlertType = "down" | "latency";
+export type AlertSeverity = "warning" | "critical";
+export type AlertStatus = "open" | "ack" | "resolved";
+
+export interface ServerAlert {
+  id: string;
+  serverId: string;
+  type: AlertType;
+  severity: AlertSeverity;
+  status: AlertStatus;
+  message: string;
+  openedAt: string;
+  ackedAt?: string;
+  resolvedAt?: string;
+  ackBy?: string;
+}
+
+export type ServerAlertWithName = ServerAlert & { serverName: string };
+
+export interface CreateServerInput {
+  teamId: string;
+  name: string;
+  baseUrl: string;
+  healthPath?: string;
+  environment?: string;
+  tags?: string[];
+  enabled?: boolean;
+  intervalSec?: number;
+  timeoutMs?: number;
+  expectedStatus?: number;
+  latencyWarnMs?: number | null;
+  createdBy?: string;
+}
+
+export interface PatchServerInput {
+  name?: string;
+  baseUrl?: string;
+  healthPath?: string;
+  environment?: string;
+  tags?: string[];
+  enabled?: boolean;
+  intervalSec?: number;
+  timeoutMs?: number;
+  expectedStatus?: number;
+  latencyWarnMs?: number | null;
+}
+
+export interface OpsSummary {
+  total: number;
+  up: number;
+  down: number;
+  unknown: number;
+  openAlerts: number;
+  criticalAlerts: number;
+  lastCheckedAt: string | null;
+}
+
+export interface OpsStore {
+  listServers(teamId: string): Server[];
+  getServer(teamId: string, id: string): Server | null;
+  createServer(input: CreateServerInput): Server;
+  updateServer(teamId: string, id: string, patch: PatchServerInput): Server;
+  deleteServer(teamId: string, id: string): void;
+  insertCheck(serverId: string, r: CheckResult, checkedAt: string): ServerCheck;
+  listChecks(serverId: string, offset: number, limit: number): { checks: ServerCheck[]; total: number };
+  /** 最近 n 条检查，按 checked_at 倒序（最新在前），供告警求值 */
+  lastNChecks(serverId: string, n: number): ServerCheck[];
+  getOpenAlert(serverId: string, type: AlertType): ServerAlert | null;
+  openAlert(serverId: string, type: AlertType, severity: AlertSeverity, message: string, now: string): ServerAlert;
+  escalateAlert(id: string, severity: AlertSeverity): void;
+  updateAlertMessage(id: string, message: string): void;
+  resolveAlert(id: string, now: string): void;
+  ackAlert(id: string, by: string, now: string): ServerAlert | null;
+  listAlerts(teamId: string, filter?: { status?: AlertStatus; serverId?: string }): ServerAlertWithName[];
+  getAlert(teamId: string, id: string): ServerAlert | null;
+  audit(teamId: string, actor: string, action: string, targetType: string | null, targetId: string | null, detail?: string): void;
+  runRetention(keepChecks: number, alertTtlDays: number): void;
+  summary(teamId: string): OpsSummary;
+}

@@ -52,6 +52,14 @@ import { LocalRunner, assertAllowedBin, resolveCommandCwd } from "../lib/modules
 import { VerificationLog, readVerificationLog } from "../lib/modules/execution/verificationLog";
 import { VerificationService, getVerificationService } from "../lib/modules/verification/service";
 import { resetRuntime } from "../lib/devflow/runtime";
+import { migrateOps, OPS_SCHEMA_SQL } from "../lib/modules/ops/schema";
+import { HttpServerChecker, parseBaseUrl, resolveHealthUrl } from "../lib/modules/ops/checker";
+import { SqliteOpsStore } from "../lib/modules/ops/store";
+import { countConsecutiveFails, evaluateAlerts } from "../lib/modules/ops/alerts";
+import { createServer as createHttpServer } from "node:http";
+import type { CheckResult, Server, ServerChecker } from "../lib/core/ports";
+import { OpsScheduler, getOpsScheduler, resetOpsScheduler, SchedulerPort } from "../lib/modules/ops/scheduler";
+import { OpsService, getOpsService, resetOpsService, actorName } from "../lib/modules/ops/service";
 
 function tempEnv() {
   const root = mkdtempSync(path.join(tmpdir(), "devflow-test-"));
@@ -66,6 +74,24 @@ function tempEnv() {
       rmSync(root, { recursive: true, force: true });
     },
   };
+}
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+class FakeChecker implements ServerChecker {
+  calls = 0;
+  pending: { resolve: (r: CheckResult) => void }[] = [];
+  check(): Promise<CheckResult> {
+    this.calls += 1;
+    const d = deferred<CheckResult>();
+    this.pending.push(d);
+    return d.promise;
+  }
 }
 
 /** 测试辅助：按顺序跳过到目标阶段并进入 */
@@ -1670,5 +1696,488 @@ test("登录：成员被移除后 403 NOT_IN_TEAM（不 500）", async () => {
     if (prev === undefined) delete process.env.DEVFLOW_AUTH;
     else process.env.DEVFLOW_AUTH = prev;
     resetAuthMode();
+  }
+});
+
+test("运维 schema：迁移建表 + 幂等 + team 索引", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrateOps(db);
+    migrateOps(db); // 幂等：再迁移不报错
+    const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as any[])
+      .map((r) => String(r.name));
+    for (const t of ["servers", "server_checks", "alerts", "ops_audit"]) {
+      assert.ok(tables.includes(t), `缺表 ${t}`);
+    }
+    const indexes = (db.prepare(`SELECT name FROM sqlite_master WHERE type='index'`).all() as any[])
+      .map((r) => String(r.name));
+    for (const i of [
+      "idx_servers_team_name",
+      "idx_servers_team",
+      "idx_checks_server_time",
+      "idx_alerts_server",
+      "idx_alerts_status",
+      "idx_ops_audit_time",
+    ]) {
+      assert.ok(indexes.includes(i), `缺索引 ${i}`);
+    }
+  } finally {
+    db.close();
+  }
+});
+
+function makeServer(over: Partial<Server> = {}): Server {
+  return {
+    id: "s1",
+    teamId: "local",
+    name: "t",
+    baseUrl: "http://127.0.0.1:1",
+    healthPath: "/",
+    tags: [],
+    enabled: true,
+    intervalSec: 60,
+    timeoutMs: 5000,
+    expectedStatus: 200,
+    latencyWarnMs: null,
+    createdBy: "me",
+    createdAt: "t",
+    updatedAt: "t",
+    lastStatus: null,
+    lastLatencyMs: null,
+    lastCheckedAt: null,
+    ...over,
+  };
+}
+
+test("运维：HTTP 检查 up（200 与 latency 记录）", async () => {
+  const http = createHttpServer((_req, res) => { res.writeHead(200); res.end("ok"); });
+  await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+  try {
+    const port = (http.address() as { port: number }).port;
+    const checker = new HttpServerChecker();
+    const r = await checker.check(makeServer({ baseUrl: `http://127.0.0.1:${port}` }));
+    assert.equal(r.status, "up");
+    assert.equal(r.httpStatus, 200);
+    assert.ok(typeof r.latencyMs === "number");
+  } finally {
+    await new Promise<void>((r) => http.close(() => r()));
+  }
+});
+
+test("运维：HTTP 检查 down（期望 200 实得 500，记录 http_status）", async () => {
+  const http = createHttpServer((_req, res) => { res.writeHead(500); res.end("boom"); });
+  await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+  try {
+    const port = (http.address() as { port: number }).port;
+    const checker = new HttpServerChecker();
+    const r = await checker.check(makeServer({ baseUrl: `http://127.0.0.1:${port}` }));
+    assert.equal(r.status, "down");
+    assert.equal(r.httpStatus, 500);
+    assert.match(r.error ?? "", /期望 200 实得 500/);
+  } finally {
+    await new Promise<void>((r) => http.close(() => r()));
+  }
+});
+
+test("运维：HTTP 检查超时（timeout_ms=150）→ timeout", async () => {
+  const http = createHttpServer(() => { /* 永不响应 */ });
+  await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+  try {
+    const port = (http.address() as { port: number }).port;
+    const checker = new HttpServerChecker();
+    const r = await checker.check(makeServer({ baseUrl: `http://127.0.0.1:${port}`, timeoutMs: 150 }));
+    assert.equal(r.status, "timeout");
+    assert.equal(r.httpStatus, null);
+  } finally {
+    await new Promise<void>((r) => http.close(() => r()));
+  }
+});
+
+test("运维：非 http(s) 或带凭据 URL 被拒绝（INVALID_URL）", () => {
+  assert.throws(() => parseBaseUrl("ftp://x/y"), (e: any) => e.code === "INVALID_URL");
+  assert.throws(() => parseBaseUrl("not-a-url"), (e: any) => e.code === "INVALID_URL");
+  assert.throws(() => parseBaseUrl("http://user:pw@127.0.0.1/"), (e: any) => e.code === "INVALID_URL");
+  assert.doesNotThrow(() => parseBaseUrl("https://example.com/base"));
+});
+
+test("运维：OPS_ALLOWED_PORTS 白名单（命中放行，未命中拒绝）", () => {
+  const prev = process.env.OPS_ALLOWED_PORTS;
+  process.env.OPS_ALLOWED_PORTS = "80,443";
+  try {
+    assert.throws(() => parseBaseUrl("http://127.0.0.1:8080/"), (e: any) => e.code === "INVALID_URL");
+    assert.doesNotThrow(() => parseBaseUrl("http://127.0.0.1:80/"));
+  } finally {
+    if (prev === undefined) delete process.env.OPS_ALLOWED_PORTS;
+    else process.env.OPS_ALLOWED_PORTS = prev;
+  }
+});
+
+test("运维：healthPath 越权被拒（改主机/端口、绝对 URL、内嵌凭据）", () => {
+  // 协议相对 URL 覆盖主机/端口 → 拒绝
+  assert.throws(
+    () => resolveHealthUrl("http://127.0.0.1:8080", "//evil.example:9999/x"),
+    (e: any) => e.code === "INVALID_HEALTH_PATH",
+  );
+  // 绝对 URL 指向别的 origin → 拒绝
+  assert.throws(
+    () => resolveHealthUrl("http://127.0.0.1:8080", "http://evil.example/x"),
+    (e: any) => e.code === "INVALID_HEALTH_PATH",
+  );
+  // 同 origin 的绝对 URL 但内嵌凭据 → 拒绝
+  assert.throws(
+    () => resolveHealthUrl("http://127.0.0.1:8080", "http://user:pw@127.0.0.1:8080/x"),
+    (e: any) => e.code === "INVALID_HEALTH_PATH",
+  );
+  // 正常相对路径仍可用
+  const ok = resolveHealthUrl("http://127.0.0.1:8080", "/health");
+  assert.equal(ok.href, "http://127.0.0.1:8080/health");
+  // 空 healthPath 回退到 "/"
+  assert.equal(resolveHealthUrl("http://127.0.0.1:8080", null).href, "http://127.0.0.1:8080/");
+});
+
+test("运维存储：服务器 CRUD + 最新检查联表注入 + 团队隔离", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "api", baseUrl: "http://127.0.0.1:8080" });
+    assert.equal(s.intervalSec, 60);
+    assert.equal(s.timeoutMs, 5000);
+    assert.equal(s.expectedStatus, 200);
+    assert.equal(s.lastStatus, null);
+
+    store.insertCheck(s.id, { status: "up", httpStatus: 200, latencyMs: 12 }, "2026-12-10T00:00:00.000Z");
+    store.insertCheck(s.id, { status: "down", httpStatus: null, latencyMs: null, error: "连接拒绝" }, "2026-12-10T00:01:00.000Z");
+    const withLast = store.getServer("local", s.id)!;
+    assert.equal(withLast.lastStatus, "down");
+    assert.equal(withLast.lastCheckedAt, "2026-12-10T00:01:00.000Z");
+
+    // 团队隔离：另一团队不可见
+    assert.equal(store.getServer("team-b", s.id), null);
+    assert.equal(store.listServers("team-b").length, 0);
+    assert.equal(store.listServers("local").length, 1);
+
+    const updated = store.updateServer("local", s.id, { name: "api-2", intervalSec: 30 });
+    assert.equal(updated.name, "api-2");
+    assert.equal(updated.intervalSec, 30);
+    store.deleteServer("local", s.id);
+    assert.equal(store.getServer("local", s.id), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维存储：检查分页 + 保留最近 500 条", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "x", baseUrl: "http://127.0.0.1:1" });
+    for (let i = 0; i < 505; i++) {
+      store.insertCheck(s.id, { status: "up", httpStatus: 200, latencyMs: i }, new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString());
+    }
+    assert.equal(store.listChecks(s.id, 0, 10).total, 505);
+    assert.equal(store.listChecks(s.id, 0, 10).checks.length, 10);
+    // 倒序：最新在前
+    assert.equal(store.listChecks(s.id, 0, 1).checks[0].latencyMs, 504);
+
+    store.runRetention(500, 30);
+    assert.equal(store.listChecks(s.id, 0, 1000).total, 500);
+    // 保留的是最新的 500 条（latency 5..504）
+    assert.equal(store.listChecks(s.id, 0, 1).checks[0].latencyMs, 504);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维存储：告警生命周期 + 列表联表 serverName + 30 天回收", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "srv", baseUrl: "http://127.0.0.1:1" });
+
+    const opened = store.openAlert(s.id, "down", "warning", "连续 3 次失败", "2026-12-10T00:00:00.000Z");
+    assert.equal(opened.status, "open");
+    store.escalateAlert(opened.id, "critical");
+    assert.equal(store.getOpenAlert(s.id, "down")!.severity, "critical");
+
+    const acked = store.ackAlert(opened.id, "me", "2026-12-10T00:01:00.000Z");
+    assert.equal(acked!.status, "ack");
+    assert.equal(acked!.ackBy, "me");
+    // 非 open 不可再 ack
+    assert.equal(store.ackAlert(opened.id, "me", "2026-12-10T00:02:00.000Z"), null);
+
+    store.resolveAlert(opened.id, new Date().toISOString());
+    assert.equal(store.getOpenAlert(s.id, "down"), null);
+
+    const list = store.listAlerts("local", {});
+    assert.equal(list.length, 1);
+    assert.equal(list[0].serverName, "srv");
+
+    // 30 天回收：40 天前 resolved 的告警被删
+    const old = store.openAlert(s.id, "down", "warning", "old", "2026-01-01T00:00:00.000Z");
+    store.resolveAlert(old.id, new Date(Date.now() - 40 * 86400000).toISOString());
+    store.runRetention(500, 30);
+    assert.equal(store.listAlerts("local", {}).length, 1); // 只剩刚 resolve 的那条
+  } finally {
+    db.close();
+  }
+});
+
+test("运维存储：summary 统计与 audit 写入", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    store.createServer({ teamId: "local", name: "a", baseUrl: "http://127.0.0.1:1" });
+    const b = store.createServer({ teamId: "local", name: "b", baseUrl: "http://127.0.0.1:2" });
+    store.insertCheck(b.id, { status: "down", httpStatus: null, latencyMs: null }, "2026-12-10T00:00:00.000Z");
+    store.openAlert(b.id, "down", "critical", "x", "2026-12-10T00:00:00.000Z");
+    store.audit("local", "me", "server.create", "server", b.id, "b");
+
+    const sum = store.summary("local");
+    assert.equal(sum.total, 2);
+    assert.equal(sum.up, 0);
+    assert.equal(sum.down, 1);
+    assert.equal(sum.unknown, 1);
+    assert.equal(sum.openAlerts, 1);
+    assert.equal(sum.criticalAlerts, 1);
+    assert.equal(sum.lastCheckedAt, "2026-12-10T00:00:00.000Z");
+
+    const audits = (db.prepare(`SELECT * FROM ops_audit WHERE team_id='local'`).all() as any[]);
+    assert.equal(audits.length, 1);
+    assert.equal(audits[0].action, "server.create");
+  } finally {
+    db.close();
+  }
+});
+
+test("运维告警：连续 3 次失败开启 down 告警，恢复后自动 resolved", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "x", baseUrl: "http://127.0.0.1:1" });
+    const now = "2026-12-10T00:00:00.000Z";
+    const fail = { status: "down" as const, httpStatus: null, latencyMs: null, error: "连接拒绝" };
+
+    store.insertCheck(s.id, fail, now);
+    assert.deepEqual(evaluateAlerts(store, s, store.listChecks(s.id, 0, 1).checks[0], now), []);
+    store.insertCheck(s.id, fail, now);
+    assert.deepEqual(evaluateAlerts(store, s, store.listChecks(s.id, 0, 1).checks[0], now), []);
+    store.insertCheck(s.id, fail, now);
+    const opened = evaluateAlerts(store, s, store.listChecks(s.id, 0, 1).checks[0], now);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].type, "down");
+    assert.equal(opened[0].severity, "warning");
+    assert.equal(store.getOpenAlert(s.id, "down")!.status, "open");
+
+    // 恢复：一次 up 自动 resolved
+    store.insertCheck(s.id, { status: "up", httpStatus: 200, latencyMs: 5 }, now);
+    const resolved = evaluateAlerts(store, s, store.listChecks(s.id, 0, 1).checks[0], now);
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].status, "resolved");
+    assert.equal(store.getOpenAlert(s.id, "down"), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维告警：10 次失败升 critical（同一条告警原地升级）", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "x", baseUrl: "http://127.0.0.1:1" });
+    const now = "2026-12-10T00:00:00.000Z";
+    const fail = { status: "down" as const, httpStatus: null, latencyMs: null, error: "x" };
+    let last: any;
+    for (let i = 0; i < 10; i++) {
+      store.insertCheck(s.id, fail, now);
+      last = store.listChecks(s.id, 0, 1).checks[0];
+      evaluateAlerts(store, s, last, now);
+    }
+    assert.equal(countConsecutiveFails(store, s.id), 10);
+    const alert = store.getOpenAlert(s.id, "down")!;
+    assert.equal(alert.severity, "critical");
+    // 同一条：未新开
+    assert.equal(store.listAlerts("local", { serverId: s.id }).length, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维告警：延迟阈值开启 latency 告警，回落自动 resolved", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "x", baseUrl: "http://127.0.0.1:1", latencyWarnMs: 1000 });
+    const now = "2026-12-10T00:00:00.000Z";
+
+    store.insertCheck(s.id, { status: "up", httpStatus: 200, latencyMs: 1200 }, now);
+    const opened = evaluateAlerts(store, s, store.listChecks(s.id, 0, 1).checks[0], now);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].type, "latency");
+    assert.equal(opened[0].severity, "warning");
+    assert.equal(store.getOpenAlert(s.id, "latency")!.status, "open");
+
+    // 延迟回落自动 resolved
+    store.insertCheck(s.id, { status: "up", httpStatus: 200, latencyMs: 50 }, now);
+    const resolved = evaluateAlerts(store, s, store.listChecks(s.id, 0, 1).checks[0], now);
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].status, "resolved");
+    assert.equal(store.getOpenAlert(s.id, "latency"), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维服务：创建校验（NAME/URL/INTERVAL/TIMEOUT/STATUS/重名）与审计", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const svc = new OpsService({ store, checker: new HttpServerChecker(), clock: SystemClock, scheduler: new OpsScheduler() });
+    assert.throws(() => svc.createServer({ teamId: "local", name: "", baseUrl: "http://x" }), (e: any) => e.code === "NAME_REQUIRED");
+    assert.throws(() => svc.createServer({ teamId: "local", name: "a", baseUrl: "ftp://x" }), (e: any) => e.code === "INVALID_URL");
+    assert.throws(() => svc.createServer({ teamId: "local", name: "a", baseUrl: "http://x", intervalSec: 5 }), (e: any) => e.code === "INVALID_INTERVAL");
+    assert.throws(() => svc.createServer({ teamId: "local", name: "a", baseUrl: "http://x", timeoutMs: 10 }), (e: any) => e.code === "INVALID_TIMEOUT");
+    assert.throws(() => svc.createServer({ teamId: "local", name: "a", baseUrl: "http://x", expectedStatus: 99 }), (e: any) => e.code === "INVALID_STATUS");
+
+    const created = svc.createServer({ teamId: "local", name: "a", baseUrl: "http://127.0.0.1:1" });
+    assert.equal(created.name, "a");
+    assert.throws(() => svc.createServer({ teamId: "local", name: "a", baseUrl: "http://127.0.0.1:2" }), (e: any) => e.code === "SERVER_NAME_EXISTS");
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM ops_audit`).get() as any).n, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维服务：手动检查在途 409，定时检查在途跳过（不重叠）", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const sched = new OpsScheduler();
+    const checker = new FakeChecker();
+    const svc = new OpsService({ store, checker, clock: SystemClock, scheduler: sched });
+    const server = store.createServer({ teamId: "local", name: "s1", baseUrl: "http://127.0.0.1:1" });
+
+    const manual = svc.checkNow("local", server.id, "me"); // 不 await，让其在途
+    await new Promise((r) => setTimeout(r, 10));
+    // 定时路径：同服务器在途 → 跳过（返回 null）
+    assert.equal(await svc.runCheckServer(server), null);
+    // 手动路径：在途 → 409
+    await assert.rejects(() => svc.checkNow("local", server.id, "me"), (e: any) => e.code === "CHECK_IN_FLIGHT");
+
+    // 释放第一个检查
+    checker.pending[0].resolve({ status: "up", httpStatus: 200, latencyMs: 1 });
+    const done = await manual;
+    assert.equal(done.check.status, "up");
+    assert.equal(done.alerts.length, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维调度器：reschedule/stopServer 生命周期、单例与重置", () => {
+  resetOpsScheduler();
+  const s1 = getOpsScheduler();
+  assert.equal(getOpsScheduler(), s1); // globalThis 单例
+  const server: Server = {
+    id: "x", teamId: "local", name: "x", baseUrl: "http://127.0.0.1:1", healthPath: "/",
+    tags: [], enabled: true, intervalSec: 15, timeoutMs: 5000, expectedStatus: 200,
+    latencyWarnMs: null, createdBy: "me", createdAt: "t", updatedAt: "t",
+    lastStatus: null, lastLatencyMs: null, lastCheckedAt: null,
+  };
+  s1.reschedule(server);
+  assert.equal(s1.pendingCount, 1);
+  s1.stopServer("x");
+  assert.equal(s1.pendingCount, 0);
+  s1.reschedule({ ...server, enabled: false });
+  assert.equal(s1.pendingCount, 0); // disabled 不起定时器
+  s1.reschedule({ ...server, intervalSec: 1 });
+  assert.equal(s1.pendingCount, 1); // 1 秒被钳制到 15 秒，但仍起一个定时器
+  resetOpsScheduler();
+  assert.notEqual(getOpsScheduler(), s1);
+  resetOpsScheduler();
+});
+
+test("运维服务：ack/resolve 状态机（非 open 不可 ack）", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const svc = new OpsService({ store, checker: new HttpServerChecker(), clock: SystemClock, scheduler: new OpsScheduler() });
+    const s = store.createServer({ teamId: "local", name: "x", baseUrl: "http://127.0.0.1:1" });
+    const a = store.openAlert(s.id, "down", "warning", "m", "2026-12-10T00:00:00.000Z");
+    assert.equal(svc.ackAlert("local", a.id, "me").status, "ack");
+    assert.throws(() => svc.ackAlert("local", a.id, "me"), (e: any) => e.code === "ALERT_NOT_OPEN");
+    assert.equal(svc.resolveAlert("local", a.id, "me").status, "resolved");
+    assert.throws(() => svc.resolveAlert("local", a.id, "me"), (e: any) => e.code === "ALERT_NOT_OPEN");
+    assert.equal(actorName({ username: "local" }), "me");
+    assert.equal(actorName({ username: "alice" }), "alice");
+  } finally {
+    db.close();
+  }
+});
+
+test("运维服务：latencyWarnMs 校验（负值/非整数拒绝）", () => {
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const svc = new OpsService({ store, checker: new HttpServerChecker(), clock: SystemClock, scheduler: sched });
+    assert.throws(() => svc.createServer({ teamId: "local", name: "a", baseUrl: "http://127.0.0.1:1", latencyWarnMs: -1 }), (e: any) => e.code === "INVALID_LATENCY_WARN");
+    assert.throws(() => svc.createServer({ teamId: "local", name: "a", baseUrl: "http://127.0.0.1:1", latencyWarnMs: 1.5 }), (e: any) => e.code === "INVALID_LATENCY_WARN");
+    const s = svc.createServer({ teamId: "local", name: "a", baseUrl: "http://127.0.0.1:1", latencyWarnMs: 1000 });
+    assert.equal(s.latencyWarnMs, 1000);
+    assert.throws(() => svc.updateServer("local", s.id, { latencyWarnMs: -5 }, "me"), (e: any) => e.code === "INVALID_LATENCY_WARN");
+  } finally {
+    sched.stop();
+    db.close();
+  }
+});
+
+test("运维服务：检查途中删除服务器不抛错且不落库", async () => {
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const checker = new FakeChecker();
+    const svc = new OpsService({ store, checker, clock: SystemClock, scheduler: sched });
+    const server = store.createServer({ teamId: "local", name: "s1", baseUrl: "http://127.0.0.1:1" });
+
+    const pending = svc.runCheckServer(server); // 不 await，让其在途
+    store.deleteServer("local", server.id);     // 检查途中删除
+    checker.pending[0].resolve({ status: "up", httpStatus: 200, latencyMs: 1 });
+    assert.equal(await pending, null);          // 不抛错，返回 null
+    assert.equal(store.listChecks(server.id, 0, 10).total, 0); // 无检查行
+  } finally {
+    sched.stop();
+    db.close();
+  }
+});
+
+test("运维服务：update/delete 审计记录真实 actor", () => {
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const svc = new OpsService({ store, checker: new HttpServerChecker(), clock: SystemClock, scheduler: sched });
+    const s = store.createServer({ teamId: "local", name: "x", baseUrl: "http://127.0.0.1:1" });
+    svc.updateServer("local", s.id, { name: "y" }, "alice");
+    svc.deleteServer("local", s.id, "alice");
+    const rows = (db.prepare(`SELECT action, actor FROM ops_audit`).all() as any[]);
+    assert.equal(rows.find((r) => r.action === "server.update").actor, "alice");
+    assert.equal(rows.find((r) => r.action === "server.delete").actor, "alice");
+  } finally {
+    sched.stop();
+    db.close();
   }
 });

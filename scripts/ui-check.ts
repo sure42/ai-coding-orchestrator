@@ -37,6 +37,27 @@ async function main() {
   await shot("templates", `${BASE}/templates`);
   await shot("settings", `${BASE}/settings`);
 
+  // 运维页冒烟（OPS_UI=1 时启用）：导航「运维」、摘要卡、服务器行（无则先经表单创建）、详情页
+  if (process.env.OPS_UI === "1") {
+    await shot("ops", `${BASE}/ops`);
+    if ((await page.getByRole("link", { name: "运维" }).count()) === 0) {
+      throw new Error("导航缺少「运维」");
+    }
+    await page.locator(".stat-ledger").waitFor({ timeout: 10000 });
+    if ((await page.locator(".ops-row").count()) === 0) {
+      await page.getByRole("button", { name: "添加服务器" }).click();
+      await page.getByLabel("服务器名称").fill(`ui-check-${Date.now()}`);
+      await page.getByLabel("服务器地址").fill("http://127.0.0.1:9");
+      await page.getByRole("button", { name: "保存" }).click();
+      await page.locator(".ops-row").first().waitFor({ timeout: 10000 });
+    }
+    await page.locator(".ops-row a").first().click();
+    await page.waitForTimeout(1200);
+    await page.locator(".kv-row").first().waitFor({ timeout: 10000 });
+    await page.screenshot({ path: path.join(OUT, "ops-detail.png") });
+    console.log("✓ ops-detail");
+  }
+
   if (REQ_ID) {
     await shot("req-overview", `${BASE}/requirements/${REQ_ID}`);
     for (const [tab, name] of [

@@ -2637,3 +2637,75 @@ pre {
 .member-username { font-weight: 600; }
 .member-time { color: var(--muted); }
 .member-owner { color: var(--muted); font-size: 11px; }
+
+/* ===== ops（运维） ===== */
+
+.ops-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.1fr) minmax(190px, 1.5fr) 90px 110px minmax(140px, 0.8fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 4px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.ops-row:not(.ops-head):hover {
+  background: rgba(21, 34, 32, 0.03);
+}
+
+.ops-head {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  border-top: 0;
+}
+
+.ops-row-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+.ops-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.ops-form {
+  margin-bottom: 16px;
+}
+
+.ops-form-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.ops-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 0.9fr);
+  gap: 16px;
+  margin-bottom: 16px;
+  align-items: start;
+}
+
+.ops-history-row {
+  display: grid;
+  grid-template-columns: 150px 90px 70px 90px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  padding: 7px 4px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.ops-history-head {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  border-top: 0;
+}

@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { migrateVerification } from "../modules/verification/schema";
 import { migrateIdentity } from "../modules/identity/schema";
+import { migrateOps } from "../modules/ops/schema";
 
 export function openDatabase(dbPath: string): DatabaseSync {
   mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -176,6 +177,7 @@ export function migrate(db: DatabaseSync): void {
 
   migrateVerification(db);
   migrateIdentity(db);
+  migrateOps(db);
 }
 
 function ensureColumns(

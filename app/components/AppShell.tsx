@@ -21,6 +21,7 @@ const NAV = [
   { href: "/board", label: "看板" },
   { href: "/templates", label: "模板库" },
   { href: "/team", label: "团队" },
+  { href: "/ops", label: "运维" },
   { href: "/settings", label: "设置" },
 ];
 
