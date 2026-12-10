@@ -2326,3 +2326,137 @@ pre {
     box-shadow: 0 -10px 30px rgba(21, 34, 32, 0.14);
   }
 }
+
+/* ===== verification ===== */
+
+.overview-side .verification-panel {
+  margin-top: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--panel);
+  padding: 16px;
+}
+
+.verification-panel {
+  display: grid;
+  gap: 10px;
+}
+
+.verification-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.verification-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.verification-controls select {
+  flex: 1;
+  min-width: 140px;
+  border: 1px solid var(--line-strong);
+  border-radius: 3px;
+  background: var(--panel);
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.verification-console-wrap {
+  display: grid;
+  gap: 8px;
+}
+
+.verification-console {
+  height: 180px;
+}
+
+.verification-load-more {
+  justify-self: start;
+}
+
+.verification-result {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.verification-result-meta {
+  color: var(--muted);
+  font-family: var(--font-code);
+  font-size: 11px;
+}
+
+.verification-truncated {
+  color: var(--amber);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.verification-jobs {
+  display: grid;
+  gap: 6px;
+}
+
+.verification-job-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 2px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  text-align: left;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.verification-job-row:hover:not(:disabled) {
+  background: rgba(21, 34, 32, 0.03);
+}
+
+.verification-job-name {
+  font-weight: 600;
+}
+
+.verification-job-meta {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--font-code);
+  font-size: 10px;
+}
+
+.verification-job-view {
+  color: var(--signal);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.command-editor-panel {
+  grid-column: 1 / -1;
+}
+
+.command-editor {
+  display: grid;
+  gap: 12px;
+}
+
+.command-editor-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  align-items: end;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+}
+
+.command-editor-row .field input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+}

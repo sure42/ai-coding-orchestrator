@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   appendFileSync,
+  existsSync,
   mkdtempSync,
   rmSync,
   readFileSync,
@@ -11,6 +12,7 @@ import {
   truncateSync,
   writeFileSync,
   mkdirSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -30,6 +32,15 @@ import {
   unregisterRun,
 } from "../lib/devflow/runRegistry";
 import { RunIO, readRunIO, readRunEvents, RUN_EVENT_MAX_BYTES } from "../lib/devflow/runIO";
+import { eventBus } from "../lib/adapters/sse/eventBus";
+import { migrateVerification, recoverStaleVerificationJobs, VERIFICATION_SCHEMA_SQL } from "../lib/modules/verification/schema";
+import { SqliteVerificationStore } from "../lib/modules/verification/store";
+import type { JobEvidence } from "../lib/core/ports";
+import { SystemClock } from "../lib/core/ports";
+import { LocalRunner, assertAllowedBin, resolveCommandCwd } from "../lib/modules/execution/localRunner";
+import { VerificationLog, readVerificationLog } from "../lib/modules/execution/verificationLog";
+import { VerificationService, getVerificationService } from "../lib/modules/verification/service";
+import { resetRuntime } from "../lib/devflow/runtime";
 
 function tempEnv() {
   const root = mkdtempSync(path.join(tmpdir(), "devflow-test-"));
@@ -942,5 +953,430 @@ test("Engine：Mock 运行落盘完整输入、事件流与输出", async () => 
     assert.ok(output.length > 0);
   } finally {
     env.close();
+  }
+});
+
+test("EventBus 适配器：subscribe/publish 透传 devflow/events", () => {
+  const received: any[] = [];
+  const off = eventBus.subscribe("req-a", (e) => received.push(e));
+  eventBus.publish({ type: "x", requirementId: "req-a", n: 1 });
+  eventBus.publish({ type: "y", requirementId: "req-b" });
+  off();
+  eventBus.publish({ type: "z", requirementId: "req-a" });
+  assert.equal(received.length, 1);
+  assert.equal(received[0].n, 1);
+});
+
+test("验证 schema：迁移建表 + 默认种子 + 幂等 + 遗留作业恢复", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-vschema-"));
+  try {
+    const dbPath = path.join(root, "v.db");
+    const db = new DatabaseSync(dbPath);
+    // 该测试只建 verification_* 表（不建 requirements），node:sqlite 默认开启外键，
+    // 关闭外键避免插入遗留作业时校验不存在的 requirements 表。
+    db.exec("PRAGMA foreign_keys = OFF;");
+    migrateVerification(db);
+    const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as any[])
+      .map((r) => String(r.name));
+    assert.ok(tables.includes("verification_commands"));
+    assert.ok(tables.includes("verification_jobs"));
+    const keys = (db.prepare(`SELECT key, gate_key FROM verification_commands ORDER BY key`).all() as any[])
+      .map((r) => `${r.key}:${r.gate_key}`);
+    assert.deepEqual(keys, ["build:regression", "health:smoke", "test:ac", "typecheck:ac"]);
+    // 幂等：再迁移不报错、种子不重复
+    migrateVerification(db);
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM verification_commands`).get() as any).n, 4);
+    // 遗留作业恢复
+    const now = new Date().toISOString();
+    const ins = db.prepare(`
+      INSERT INTO verification_jobs
+        (id, requirement_id, project_key, stage, command_key, command_label, command_argv, cwd,
+         status, expected_exit_code, timeout_ms, triggered_by, evidence_json, created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    ins.run("j1", "r1", "default", 5, "test", "运行测试", "[]", ".", "running", 0, 60000, "human", "{}", now);
+    ins.run("j2", "r1", "default", 5, "test", "运行测试", "[]", ".", "queued", 0, 60000, "human", "{}", now);
+    recoverStaleVerificationJobs(db);
+    const rows = db.prepare(`SELECT id, status FROM verification_jobs ORDER BY id`).all() as any[];
+    assert.deepEqual(rows.map((r) => `${r.id}:${r.status}`), ["j1:failed", "j2:failed"]);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("验证存储：命令 CRUD 与作业生命周期", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    // 只建 verification_* 表（不建 requirements），node:sqlite 默认开启外键，
+    // 关闭外键避免插入作业时校验不存在的 requirements 表。
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(VERIFICATION_SCHEMA_SQL); // 只建表，不种默认命令，隔离测试 CRUD
+    const store = new SqliteVerificationStore(db);
+    store.upsertCommands("default", [
+      { key: "test", projectKey: "default", label: "运行测试", argv: ["pnpm", "test"], cwd: undefined, timeoutMs: 600000, envAllowlist: [], expectedExitCode: 0, gateKey: "ac", enabled: true },
+      { key: "build", projectKey: "default", label: "构建", argv: ["pnpm", "build"], cwd: undefined, timeoutMs: 600000, envAllowlist: [], expectedExitCode: 0, gateKey: "regression", enabled: false },
+    ]);
+    assert.equal(store.getCommand("default", "test")?.label, "运行测试");
+    assert.equal(store.listCommands("default").length, 2);
+
+    const job = store.createJob({
+      requirementId: "r1", projectKey: "default", stage: 5, commandKey: "test",
+      commandLabel: "运行测试", commandArgv: ["pnpm", "test"], cwd: "/x",
+      expectedExitCode: 0, timeoutMs: 600000, gateKey: "ac", triggeredBy: "human",
+    });
+    assert.equal(job.status, "queued");
+    assert.equal(job.gateKey, "ac"); // 联表注入
+
+    store.setJobStatus("r1", job.id, { status: "running", startedAt: "t", logPath: "verifications/x/log.txt" });
+    const ev: JobEvidence = { commandKey: "test", status: "succeeded", exitCode: 0, expectedExitCode: 0, durationMs: 12, gateKey: "ac", logPath: "verifications/x/log.txt", passed: true };
+    const done = store.setJobEvidence("r1", job.id, ev);
+    assert.equal(done.evidence.passed, true);
+    assert.equal(done.logPath, "verifications/x/log.txt");
+
+    assert.equal(store.listJobs("r1", 5).length, 1);
+    assert.equal(store.listJobs("r1", 6).length, 0);
+    assert.throws(() => store.getJob("r1", "nope"), (e: any) => e.code === "JOB_NOT_FOUND");
+  } finally {
+    db.close();
+  }
+});
+
+async function drainRunner<T, R>(gen: AsyncGenerator<T, R>): Promise<{ events: T[]; result: R }> {
+  const events: T[] = [];
+  let step = await gen.next();
+  while (!step.done) {
+    events.push(step.value);
+    step = await gen.next();
+  }
+  return { events, result: step.value };
+}
+
+test("本地 Runner：非白名单可执行文件被拒绝", async () => {
+  const runner = new LocalRunner();
+  await assert.rejects(
+    async () => {
+      await drainRunner(runner.run({
+        commandKey: "x", argv: ["sh", "-c", "echo hi"], cwd: process.cwd(),
+        envAllowlist: [], timeoutMs: 1000, expectedExitCode: 0,
+        signal: new AbortController().signal,
+      }));
+    },
+    (e: any) => e.code === "BIN_NOT_ALLOWED",
+  );
+  assert.throws(() => assertAllowedBin("rm"), (e: any) => e.code === "BIN_NOT_ALLOWED");
+  assert.doesNotThrow(() => assertAllowedBin("pnpm.cmd"));
+});
+
+test("本地 Runner：cwd 越界被拒绝", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-cwd-"));
+  try {
+    assert.throws(() => resolveCommandCwd(root, "../outside"), (e: any) => e.code === "CWD_OUTSIDE_REPO");
+    assert.throws(() => resolveCommandCwd(undefined, undefined), (e: any) => e.code === "REPO_NOT_BOUND");
+    assert.equal(resolveCommandCwd(root, undefined), path.resolve(root));
+    mkdirSync(path.join(root, "sub"));
+    assert.equal(resolveCommandCwd(root, "sub"), path.resolve(root, "sub"));
+    // 不存在的 cwd 现在直接 409，而非延后到 spawn 失败
+    assert.throws(() => resolveCommandCwd(root, "missing"), (e: any) => e.code === "CWD_OUTSIDE_REPO");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("本地 Runner：cwd 经 junction 越界被拒绝", (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-junc-"));
+  const outside = mkdtempSync(path.join(tmpdir(), "devflow-outside-"));
+  try {
+    const link = path.join(root, "link");
+    try {
+      symlinkSync(outside, link, "junction");
+    } catch (e: any) {
+      if (e.code === "EPERM" || e.code === "EACCES") {
+        t.skip("无创建 junction 权限");
+        return;
+      }
+      throw e;
+    }
+    assert.throws(() => resolveCommandCwd(root, "link"), (e: any) => e.code === "CWD_OUTSIDE_REPO");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("本地 Runner：超时标记 timed_out 并杀掉进程", { timeout: 15000 }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-timeout-"));
+  try {
+    const runner = new LocalRunner();
+    const { result } = await drainRunner(runner.run({
+      commandKey: "x", argv: ["node", "-e", "setTimeout(()=>{},10000)"], cwd: root,
+      envAllowlist: [], timeoutMs: 300, expectedExitCode: 0,
+      signal: new AbortController().signal,
+    }));
+    assert.equal(result.status, "timed_out");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("本地 Runner：cancel 后状态 cancelled", { timeout: 15000 }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-cancel-"));
+  try {
+    const controller = registerRun("vjob-cancel");
+    const runner = new LocalRunner();
+    const p = drainRunner(runner.run({
+      commandKey: "x", argv: ["node", "-e", "setTimeout(()=>{},10000)"], cwd: root,
+      envAllowlist: [], timeoutMs: 10000, expectedExitCode: 0,
+      signal: controller.signal,
+    }));
+    await new Promise((r) => setTimeout(r, 200));
+    abortRun("vjob-cancel");
+    const { result } = await p;
+    assert.equal(result.status, "cancelled");
+    unregisterRun("vjob-cancel");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("本地 Runner：退出码与 expected 不符 → failed", { timeout: 15000 }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-exit-"));
+  try {
+    const runner = new LocalRunner();
+    const { result, events } = await drainRunner(runner.run({
+      commandKey: "x", argv: ["node", "-e", "console.log('bye'); process.exit(3)"], cwd: root,
+      envAllowlist: [], timeoutMs: 10000, expectedExitCode: 0,
+      signal: new AbortController().signal,
+    }));
+    assert.equal(result.status, "failed");
+    assert.equal(result.exitCode, 3);
+    assert.ok(events.some((e) => e.type === "log"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("本地 Runner：env 白名单只透传白名单变量", { timeout: 15000 }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-env-"));
+  const prev = process.env.DEVFLOW_TEST_LEAK;
+  process.env.DEVFLOW_TEST_LEAK = "secret";
+  try {
+    const runner = new LocalRunner();
+    const logText = (evs: { type: string; text?: string }[]) =>
+      evs.filter((e) => e.type === "log").map((e) => e.text ?? "").join("");
+    const stripped = await drainRunner(runner.run({
+      commandKey: "x", argv: ["node", "-e", "console.log(process.env.DEVFLOW_TEST_LEAK ?? 'none')"], cwd: root,
+      envAllowlist: [], timeoutMs: 10000, expectedExitCode: 0,
+      signal: new AbortController().signal,
+    }));
+    const leaked = await drainRunner(runner.run({
+      commandKey: "x", argv: ["node", "-e", "console.log(process.env.DEVFLOW_TEST_LEAK ?? 'none')"], cwd: root,
+      envAllowlist: ["DEVFLOW_TEST_LEAK"], timeoutMs: 10000, expectedExitCode: 0,
+      signal: new AbortController().signal,
+    }));
+    assert.match(logText(stripped.events as any), /none/);
+    assert.match(logText(leaked.events as any), /secret/);
+  } finally {
+    if (prev === undefined) delete process.env.DEVFLOW_TEST_LEAK;
+    else process.env.DEVFLOW_TEST_LEAK = prev;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("验证日志：超 20MB 写截断标记且只写一次", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-vlog-"));
+  try {
+    const file = path.join(root, "verifications", "vj", "log.txt");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, "");
+    truncateSync(file, RUN_EVENT_MAX_BYTES);
+    appendFileSync(file, "\n");
+    const log = new VerificationLog(root, "vj");
+    log.append("stdout", "should-drop");
+    log.append("stdout", "still-drop");
+    const text = readFileSync(file, "utf8");
+    assert.equal((text.match(/日志已截断/g) ?? []).length, 1);
+    assert.ok(!text.includes("should-drop"));
+    const page = readVerificationLog(root, log.relPath, 0, 10);
+    assert.equal(page.truncated, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function makeVerificationService(env: ReturnType<typeof tempEnv>) {
+  const store = new SqliteVerificationStore(env.repo.database);
+  return {
+    store,
+    svc: new VerificationService({
+      repo: env.repo,
+      store,
+      runner: new LocalRunner(),
+      bus: eventBus,
+      clock: SystemClock,
+    }),
+  };
+}
+
+function advanceToStage(repo: any, id: string, stage: number) {
+  for (let s = 0; s < stage; s++) {
+    repo.enterStage(id, s);
+    repo.skipStage(id, s, `跳过${s}`);
+  }
+  repo.enterStage(id, stage);
+}
+
+test("验证服务：阶段 5 去验证 → succeeded → 卡点不自动通过", { timeout: 15000 }, async () => {
+  const env = tempEnv();
+  const repoDir = mkdtempSync(path.join(tmpdir(), "devflow-vrepo-"));
+  try {
+    const req = env.repo.createRequirement({ title: "验证服务", rawInput: "x", repoDir });
+    advanceToStage(env.repo, req.id, 5);
+
+    const { store, svc } = makeVerificationService(env);
+    store.upsertCommands("default", [
+      { key: "mock-run", projectKey: "default", label: "Mock 运行", argv: ["node", "-e", "console.log('ok')"], cwd: undefined, timeoutMs: 30000, envAllowlist: [], expectedExitCode: 0, gateKey: "ac", enabled: true },
+    ]);
+
+    const events: any[] = [];
+    for await (const ev of svc.start(req.id, 5, "mock-run")) events.push(ev);
+
+    const done = events.find((e) => e.type === "job_done");
+    assert.equal(done.status, "succeeded");
+    assert.equal(done.passed, true);
+
+    const job = store.listJobs(req.id, 5)[0];
+    assert.equal(job.status, "succeeded");
+    assert.equal(job.evidence.passed, true);
+    assert.ok(job.logPath);
+    assert.ok(existsSync(path.join(req.workspaceDir, job.logPath!)));
+
+    // 结果只产生证据，不自动通过卡点、不自动勾选门禁（阶段状态仍停在可签字态，绝非 approved）
+    assert.notEqual(env.repo.getStage(req.id, 5).status, "approved");
+    const approved = env.repo.listCheckpoints(req.id, 5).filter((c) => c.decision === "approved");
+    assert.equal(approved.length, 0);
+  } finally {
+    env.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("验证服务：start 校验（非 5/6 阶段 / 命令不存在 / 未绑定 repoDir）", async () => {
+  const env = tempEnv();
+  const repoDir = mkdtempSync(path.join(tmpdir(), "devflow-vrepo-"));
+  try {
+    const req = env.repo.createRequirement({ title: "验证校验", rawInput: "x", repoDir });
+    advanceToStage(env.repo, req.id, 5);
+    const { svc } = makeVerificationService(env);
+
+    await assert.rejects(
+      async () => { await svc.start(req.id, 3, "test").next(); },
+      (e: any) => e.code === "INVALID_STAGE",
+    );
+    await assert.rejects(
+      async () => { await svc.start(req.id, 5, "nope").next(); },
+      (e: any) => e.code === "COMMAND_NOT_FOUND",
+    );
+
+    const req2 = env.repo.createRequirement({ title: "验证无仓库", rawInput: "x" });
+    advanceToStage(env.repo, req2.id, 5);
+    await assert.rejects(
+      async () => { await svc.start(req2.id, 5, "test").next(); },
+      (e: any) => e.code === "REPO_NOT_BOUND",
+    );
+  } finally {
+    env.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("验证服务：并发作业守卫（同需求已有运行中作业 → JOB_ALREADY_RUNNING）", { timeout: 15000 }, async () => {
+  const env = tempEnv();
+  const repoDir = mkdtempSync(path.join(tmpdir(), "devflow-vrepo-"));
+  try {
+    const req = env.repo.createRequirement({ title: "验证并发", rawInput: "x", repoDir });
+    advanceToStage(env.repo, req.id, 5);
+    const { store, svc } = makeVerificationService(env);
+    store.upsertCommands("default", [
+      { key: "slow", projectKey: "default", label: "慢任务", argv: ["node", "-e", "setTimeout(()=>{},3000)"], cwd: undefined, timeoutMs: 30000, envAllowlist: [], expectedExitCode: 0, gateKey: "ac", enabled: true },
+    ]);
+
+    const gen = svc.start(req.id, 5, "slow");
+    const first = await gen.next(); // 建作业并 yield job_started（作业 status=queued）
+    assert.equal((first.value as any).type, "job_started");
+
+    await assert.rejects(
+      async () => { await svc.start(req.id, 5, "slow").next(); },
+      (e: any) => e.code === "JOB_ALREADY_RUNNING",
+    );
+
+    await gen.return(undefined); // 清理生成器（尚未 spawn 子进程）
+  } finally {
+    env.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("验证服务：cancel 映射 abortRun → 作业 cancelled 且证据不通过", { timeout: 15000 }, async () => {
+  const env = tempEnv();
+  const repoDir = mkdtempSync(path.join(tmpdir(), "devflow-vrepo-"));
+  try {
+    const req = env.repo.createRequirement({ title: "验证取消", rawInput: "x", repoDir });
+    advanceToStage(env.repo, req.id, 5);
+    const { store, svc } = makeVerificationService(env);
+    store.upsertCommands("default", [
+      { key: "slow", projectKey: "default", label: "慢任务", argv: ["node", "-e", "setTimeout(()=>{},10000)"], cwd: undefined, timeoutMs: 60000, envAllowlist: [], expectedExitCode: 0, gateKey: "ac", enabled: true },
+    ]);
+
+    const gen = svc.start(req.id, 5, "slow");
+    const first = await gen.next();
+    const jobId = (first.value as any).jobId;
+    assert.equal((first.value as any).type, "job_started");
+
+    // 第二个 next 会让作业进入 running 并注册中止控制器；不 await，等待其运行中
+    const running = gen.next();
+    await new Promise((r) => setTimeout(r, 300));
+    const res = svc.cancel(req.id, jobId);
+    assert.equal(res.cancelled, true);
+    assert.equal(res.jobId, jobId);
+
+    const second = await running;
+    assert.equal((second.value as any).type, "job_done");
+    assert.equal((second.value as any).status, "cancelled");
+
+    const job = store.getJob(req.id, jobId);
+    assert.equal(job.status, "cancelled");
+    assert.equal(job.evidence.status, "cancelled");
+    assert.equal(job.evidence.passed, false);
+  } finally {
+    env.close();
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("验证服务：resetRuntime 清空单例缓存，重建后可继续使用", { timeout: 15000 }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-vreset-"));
+  const prevDb = process.env.DEVFLOW_DB;
+  const prevWs = process.env.WORKSPACE_ROOT;
+  process.env.DEVFLOW_DB = path.join(root, "devflow.db");
+  process.env.WORKSPACE_ROOT = path.join(root, "workspace");
+  try {
+    const svc1 = await getVerificationService();
+    const svc2 = await getVerificationService();
+    assert.equal(svc1, svc2); // 单例缓存命中
+
+    resetRuntime(); // 关闭 db 并清空验证服务单例缓存
+    const svc3 = await getVerificationService();
+    assert.notEqual(svc3, svc1); // 缓存被清空，重建新实例（新数据库连接）
+
+    const cmds = svc3.listCommands(); // 新连接可用：默认种子命令
+    assert.ok(Array.isArray(cmds));
+    assert.ok(cmds.length > 0);
+  } finally {
+    resetRuntime();
+    if (prevDb === undefined) delete process.env.DEVFLOW_DB;
+    else process.env.DEVFLOW_DB = prevDb;
+    if (prevWs === undefined) delete process.env.WORKSPACE_ROOT;
+    else process.env.WORKSPACE_ROOT = prevWs;
+    rmSync(root, { recursive: true, force: true });
   }
 });

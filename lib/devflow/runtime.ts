@@ -9,6 +9,8 @@ import {
 } from "./config";
 import { DevflowEngine } from "./engine";
 import { createRepository, Repository } from "./repo";
+import { recoverStaleVerificationJobs } from "../modules/verification/schema";
+import { resetVerificationService } from "../modules/verification/service";
 
 let repo: Repository | null = null;
 let engine: DevflowEngine | null = null;
@@ -31,6 +33,7 @@ export async function getRepository(): Promise<Repository> {
     });
     // 只有服务启动/重建 runtime 时清理遗留 running；导入脚本不会误杀服务中的运行
     repo.recoverStaleRuns();
+    recoverStaleVerificationJobs(repo.database);
     currentKey = key;
     engine = null;
   }
@@ -46,6 +49,8 @@ export async function getEngine(): Promise<DevflowEngine> {
 
 /** 设置变更后清空缓存，下次请求重新加载 */
 export function resetRuntime(): void {
+  // 先清掉验证服务单例：它包装了下面要关闭的同一个 DatabaseSync，避免残留已关闭连接
+  resetVerificationService();
   repo?.close();
   repo = null;
   engine = null;

@@ -76,6 +76,11 @@ export class Repository {
     this.db.close();
   }
 
+  /** verification 模块复用同一 SQLite 连接（只管理自己的 verification_* 表，不触碰 flow 表）。 */
+  get database(): DatabaseSync {
+    return this.db;
+  }
+
   // ===== 需求 =====
 
   createRequirement(input: {

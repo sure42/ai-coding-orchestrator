@@ -202,6 +202,8 @@ export default function SettingsPage() {
             </div>
           </section>
 
+          <VerificationCommandsEditor />
+
           <section className="panel settings-foot">
             <div className="panel-head">
               <div>
@@ -231,5 +233,204 @@ export default function SettingsPage() {
         </div>
       )}
     </AppShell>
+  );
+}
+
+type Cmd = {
+  key: string;
+  projectKey: string;
+  label: string;
+  argv: string[];
+  cwd?: string;
+  timeoutMs: number;
+  envAllowlist: string[];
+  expectedExitCode: number;
+  gateKey: string | null;
+  enabled: boolean;
+};
+
+function VerificationCommandsEditor() {
+  const [commands, setCommands] = useState<Cmd[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  async function load() {
+    try {
+      const res = await fetch("/api/settings/commands");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "读取命令失败");
+      setCommands(Array.isArray(data.commands) ? data.commands : []);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  function patch(index: number, p: Partial<Cmd>) {
+    setCommands((cs) => cs.map((c, i) => (i === index ? { ...c, ...p } : c)));
+  }
+
+  function add() {
+    setCommands((cs) => [
+      ...cs,
+      {
+        key: "",
+        projectKey: "default",
+        label: "",
+        argv: ["pnpm", "test"],
+        cwd: undefined,
+        timeoutMs: 600000,
+        envAllowlist: [],
+        expectedExitCode: 0,
+        gateKey: "ac",
+        enabled: true,
+      },
+    ]);
+  }
+
+  function remove(index: number) {
+    setCommands((cs) => cs.filter((_, i) => i !== index));
+  }
+
+  async function save() {
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await fetch("/api/settings/commands", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ commands }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "保存失败");
+      setCommands(Array.isArray(data.commands) ? data.commands : []);
+      setNotice("验证命令已保存。");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (loading) return <Spinner label="读取验证命令…" />;
+
+  return (
+    <section className="panel command-editor-panel">
+      <div className="panel-head">
+        <div>
+          <p className="panel-title">验证命令</p>
+          <p className="panel-note">
+            阶段 5/6「去验证」可执行的白名单命令；argv[0] 必须是 pnpm / npm / npx / node / curl / git。
+          </p>
+        </div>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={add}>
+          新增命令
+        </button>
+      </div>
+      {commands.length === 0 ? (
+        <p className="panel-note">还没有验证命令。</p>
+      ) : (
+        <div className="command-editor">
+          {commands.map((c, i) => (
+            <div key={i} className="command-editor-row">
+              <label className="field">
+                <span>key</span>
+                <input
+                  value={c.key}
+                  onChange={(e) => patch(i, { key: e.target.value })}
+                  placeholder="test"
+                />
+              </label>
+              <label className="field">
+                <span>label</span>
+                <input
+                  value={c.label}
+                  onChange={(e) => patch(i, { label: e.target.value })}
+                  placeholder="运行测试"
+                />
+              </label>
+              <label className="field">
+                <span>argv（空格分隔）</span>
+                <input
+                  value={c.argv.join(" ")}
+                  onChange={(e) =>
+                    patch(i, { argv: e.target.value.split(/\s+/).filter(Boolean) })
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>cwd（相对 repoDir，可空）</span>
+                <input
+                  value={c.cwd ?? ""}
+                  onChange={(e) => patch(i, { cwd: e.target.value || undefined })}
+                />
+              </label>
+              <label className="field">
+                <span>超时 ms</span>
+                <input
+                  type="number"
+                  min={1000}
+                  step={1000}
+                  value={c.timeoutMs}
+                  onChange={(e) =>
+                    patch(i, { timeoutMs: Number(e.target.value) || 600000 })
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>预期退出码</span>
+                <input
+                  type="number"
+                  value={c.expectedExitCode}
+                  onChange={(e) =>
+                    patch(i, { expectedExitCode: Number(e.target.value) || 0 })
+                  }
+                />
+              </label>
+              <label className="field">
+                <span>门禁项</span>
+                <select
+                  value={c.gateKey ?? ""}
+                  onChange={(e) => patch(i, { gateKey: e.target.value || null })}
+                >
+                  <option value="">无</option>
+                  <option value="ac">ac</option>
+                  <option value="smoke">smoke</option>
+                  <option value="regression">regression</option>
+                  <option value="regressionFinalCode">regressionFinalCode</option>
+                  <option value="manualTest">manualTest</option>
+                </select>
+              </label>
+              <label className="field">
+                <span>启用</span>
+                <input
+                  type="checkbox"
+                  checked={c.enabled}
+                  onChange={(e) => patch(i, { enabled: e.target.checked })}
+                />
+              </label>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => remove(i)}>
+                删除
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="button-row">
+        <button type="button" className="btn btn-primary" disabled={saving} onClick={save}>
+          {saving ? "保存中…" : "保存命令"}
+        </button>
+      </div>
+      {notice ? <p className="form-notice">{notice}</p> : null}
+      {error ? <p className="form-error">{error}</p> : null}
+    </section>
   );
 }

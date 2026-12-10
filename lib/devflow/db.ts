@@ -4,6 +4,7 @@
 import { mkdirSync } from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { migrateVerification } from "../modules/verification/schema";
 
 export function openDatabase(dbPath: string): DatabaseSync {
   mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -171,6 +172,8 @@ export function migrate(db: DatabaseSync): void {
     ["events_path", "TEXT"],
     ["output_path", "TEXT"],
   ]);
+
+  migrateVerification(db);
 }
 
 function ensureColumns(

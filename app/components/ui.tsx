@@ -88,6 +88,7 @@ export function toneOf(status: string | undefined): string {
     case "approved":
     case "confirmed":
     case "completed":
+    case "succeeded":
       return "ok";
     case "awaiting_checkpoint":
     case "pending":
@@ -98,11 +99,13 @@ export function toneOf(status: string | undefined): string {
     case "blocked":
     case "changes_requested":
     case "failed":
+    case "timed_out":
     case "open":
       return "alert";
     case "skipped":
     case "superseded":
     case "archived":
+    case "cancelled":
       return "muted";
     default:
       return "idle";

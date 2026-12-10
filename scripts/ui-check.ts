@@ -80,6 +80,25 @@ async function main() {
       await page.screenshot({ path: path.join(OUT, `${name}.png`) });
       console.log(`✓ ${name}`);
     }
+
+    // 验证面板（阶段 5/6）：切回概览页断言面板渲染；VERIFY_UI=1 时跑完整流式冒烟并断言门禁不被自动勾选
+    await page.getByRole("tab", { name: "概览" }).click();
+    await page.waitForTimeout(1200);
+    const verifyBtn = page.getByRole("button", { name: "去验证" });
+    if ((await verifyBtn.count()) === 0) throw new Error("验证面板未渲染（阶段 5/6 应有「去验证」按钮）");
+    await page.locator(".verification-panel").waitFor({ timeout: 10000 });
+    if (process.env.VERIFY_UI === "1") {
+      await verifyBtn.first().click();
+      await page.locator(".verification-console .log-line").first().waitFor({ timeout: 30000 });
+      await page.screenshot({ path: path.join(OUT, "req-verification.png") });
+      console.log("✓ req-verification");
+      const checked = await page
+        .locator(".gate-row input[type=checkbox]")
+        .evaluateAll((els) => (els as HTMLInputElement[]).filter((e) => e.checked).length);
+      if (checked > 0) throw new Error("验证结果自动勾选了门禁复选框");
+    } else {
+      console.log("✓ verification-panel（未点击；VERIFY_UI=1 可跑完整流式冒烟）");
+    }
   }
 
   await browser.close();

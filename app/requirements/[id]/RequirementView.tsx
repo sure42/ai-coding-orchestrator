@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckpointPanel } from "@/app/components/CheckpointPanel";
+import { VerificationPanel } from "@/app/components/VerificationPanel";
 import {
   artifactTypeLabel,
   roleLabel,
@@ -845,6 +846,13 @@ export function RequirementView({ id }: { id: string }) {
                   checkpoints={detail.checkpoints}
                   onDone={load}
                 />
+                {stageDef && (stageDef.stage === 5 || stageDef.stage === 6) ? (
+                  <VerificationPanel
+                    requirementId={id}
+                    stage={stageDef.stage}
+                    stageState={stageState!}
+                  />
+                ) : null}
               </div>
             </div>
           ) : null}
