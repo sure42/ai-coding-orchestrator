@@ -40,12 +40,13 @@ import { SystemClock } from "../lib/core/ports";
 import { getAuthMode, resetAuthMode, LOCAL_USER, TeamRole, AuthUser } from "../lib/modules/identity/config";
 import { IDENTITY_SCHEMA_SQL, migrateIdentity, bootstrapIdentity } from "../lib/modules/identity/schema";
 import { hashPassword, verifyPassword } from "../lib/modules/identity/crypto";
-import { createSession, hashToken, serializeCookie, clearCookie, isSessionExpired, shouldSlideSession } from "../lib/modules/identity/session";
+import { createSession, hashToken, serializeCookie, clearCookie, isSessionExpired, shouldSlideSession, generateApiToken, hashApiToken } from "../lib/modules/identity/session";
 import { SqliteIdentityStore } from "../lib/modules/identity/store";
 import type { MemberRecord } from "../lib/modules/identity/store";
 import {
   getAuthUser, assertRole, assertRequirementAccess, assertMemberRoleChange, assertMemberRemoval,
-  resolveUserFromToken, register, login,
+  resolveUserFromToken, register, login, resolveUserFromApiToken,
+  createApiToken, listApiTokens, revokeApiToken, resetMemberPassword, removeMemberAs,
 } from "../lib/modules/identity/auth";
 import type { Requirement } from "../lib/devflow/types";
 import { LocalRunner, assertAllowedBin, resolveCommandCwd } from "../lib/modules/execution/localRunner";
@@ -59,7 +60,8 @@ import { countConsecutiveFails, evaluateAlerts } from "../lib/modules/ops/alerts
 import { createServer as createHttpServer } from "node:http";
 import type { CheckResult, Server, ServerChecker } from "../lib/core/ports";
 import { OpsScheduler, getOpsScheduler, resetOpsScheduler, SchedulerPort } from "../lib/modules/ops/scheduler";
-import { OpsService, getOpsService, resetOpsService, actorName } from "../lib/modules/ops/service";
+import { OpsService, getOpsService, resetOpsService, actorName, parseStatsWindow } from "../lib/modules/ops/service";
+import { hmacSha256, validateWebhookUrl } from "../lib/modules/ops/webhooks";
 
 function tempEnv() {
   const root = mkdtempSync(path.join(tmpdir(), "devflow-test-"));
@@ -92,6 +94,45 @@ class FakeChecker implements ServerChecker {
     this.pending.push(d);
     return d.promise;
   }
+}
+
+/** 按顺序返回预设结果；耗尽后回退 up。 */
+class ScriptedChecker implements ServerChecker {
+  constructor(private readonly results: CheckResult[]) {}
+  async check(_s: Server): Promise<CheckResult> {
+    return this.results.shift() ?? { status: "up", httpStatus: 200, latencyMs: 1 };
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor 超时");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+function startWebhookReceiver() {
+  const received: { body: string; headers: Record<string, string | string[] | undefined>; payload: any }[] = [];
+  const http = createHttpServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      try {
+        received.push({ body, headers: { ...req.headers }, payload: JSON.parse(body) });
+      } catch {
+        received.push({ body, headers: { ...req.headers }, payload: null });
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+    });
+  });
+  return {
+    received,
+    listen: () => new Promise<void>((r) => http.listen(0, "127.0.0.1", r)),
+    port: () => (http.address() as { port: number }).port,
+    close: () => new Promise<void>((r) => http.close(() => r())),
+  };
 }
 
 /** 测试辅助：按顺序跳过到目标阶段并进入 */
@@ -1435,8 +1476,9 @@ test("身份 schema：建五表 + requirements 加列 + 默认团队 + 幂等", 
     assert.ok(cols.includes("team_id"));
     assert.ok(cols.includes("owner_user_id"));
     assert.ok(db.prepare(`SELECT id FROM teams WHERE slug='default'`).get());
+    assert.ok(db.prepare(`SELECT id FROM teams WHERE id='local' AND slug='local'`).get()); // auth-off 本地团队
     migrateIdentity(db); // 幂等
-    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM teams`).get() as any).n, 1);
+    assert.equal((db.prepare(`SELECT COUNT(*) AS n FROM teams`).get() as any).n, 2);
     db.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1699,6 +1741,353 @@ test("登录：成员被移除后 403 NOT_IN_TEAM（不 500）", async () => {
   }
 });
 
+test("API Token：生成格式、仅存哈希、CRUD 与 active 过滤", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+
+    const { rawToken, tokenHash, prefix } = generateApiToken();
+    assert.match(rawToken, /^dvf_[A-Za-z0-9_-]{43}$/);
+    assert.equal(tokenHash, hashApiToken(rawToken));
+    assert.notEqual(tokenHash, rawToken);
+    assert.equal(prefix, rawToken.slice(0, 12));
+
+    const created = store.createToken({ userId: user.id, teamId: "t1", name: "ci", tokenHash, prefix });
+    assert.equal(created.name, "ci");
+    assert.equal(created.revokedAt, null);
+    assert.equal(created.lastUsedAt, null);
+    assert.equal(store.findActiveTokenByHash(tokenHash)?.id, created.id);
+    assert.equal(store.listTokens(user.id).length, 1);
+
+    store.touchToken(created.id);
+    assert.ok(store.listTokens(user.id)[0].lastUsedAt);
+
+    assert.equal(store.revokeToken(user.id, created.id), true);
+    assert.equal(store.findActiveTokenByHash(tokenHash), null);
+    assert.equal(store.revokeToken(user.id, created.id), false); // 已撤销不可再撤销
+    assert.ok(store.listTokens(user.id)[0].revokedAt);
+  } finally {
+    db.close();
+  }
+});
+
+test("API Token：过期 token 被 findActiveTokenByHash 过滤", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+    const { tokenHash, prefix } = generateApiToken();
+    store.createToken({ userId: user.id, teamId: "t1", name: "exp", tokenHash, prefix, expiresAt: new Date(Date.now() - 1000).toISOString() });
+    assert.equal(store.findActiveTokenByHash(tokenHash), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("API Token：Bearer 解析身份 + 撤销/过期/非法 null + 移除成员 NOT_IN_TEAM", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-apitoken-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "a.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+
+    const { rawToken, tokenHash, prefix } = generateApiToken();
+    const created = store.createToken({ userId: user.id, teamId: "t1", name: "n", tokenHash, prefix });
+    const resolved = await resolveUserFromApiToken(store, rawToken);
+    assert.equal(resolved?.id, user.id);
+    assert.equal(resolved?.role, "owner");
+    assert.ok(store.listTokens(user.id)[0].lastUsedAt); // last_used_at 已回写
+
+    assert.equal(await resolveUserFromApiToken(store, "dvf_bogus"), null); // 非法
+
+    store.revokeToken(user.id, created.id);
+    assert.equal(await resolveUserFromApiToken(store, rawToken), null); // 已撤销
+
+    const e = generateApiToken();
+    store.createToken({ userId: user.id, teamId: "t1", name: "e", tokenHash: e.tokenHash, prefix: e.prefix, expiresAt: new Date(Date.now() - 1000).toISOString() });
+    assert.equal(await resolveUserFromApiToken(store, e.rawToken), null); // 已过期
+
+    const m = generateApiToken();
+    store.createToken({ userId: user.id, teamId: "t1", name: "m", tokenHash: m.tokenHash, prefix: m.prefix });
+    store.removeMember("t1", user.id);
+    await assert.rejects(() => resolveUserFromApiToken(store, m.rawToken), (e: any) => e.code === "NOT_IN_TEAM");
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("API Token 服务：auth-off 409", async () => {
+  assert.equal(getAuthMode(), "off");
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+    const authUser = { id: user.id, username: user.username, displayName: user.displayName, teamId: "t1", role: "owner" as TeamRole };
+    await assert.rejects(() => createApiToken(authUser, { name: "ci" }, store), (e: any) => e.code === "AUTH_DISABLED");
+  } finally {
+    db.close();
+  }
+});
+
+test("API Token 服务：创建/列表/撤销 + 名称校验", async () => {
+  const prev = process.env.DEVFLOW_AUTH;
+  process.env.DEVFLOW_AUTH = "on";
+  resetAuthMode();
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-tokensvc-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "t.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+    const authUser = { id: user.id, username: user.username, displayName: user.displayName, teamId: "t1", role: "owner" as TeamRole };
+
+    await assert.rejects(() => createApiToken(authUser, { name: "" }, store), (e: any) => e.code === "INVALID_TOKEN_NAME");
+    await assert.rejects(() => createApiToken(authUser, { name: "x".repeat(81) }, store), (e: any) => e.code === "INVALID_TOKEN_NAME");
+
+    const { rawToken, tokenInfo } = await createApiToken(authUser, { name: "ci" }, store);
+    assert.match(rawToken, /^dvf_/);
+    assert.equal(tokenInfo.name, "ci");
+    assert.equal(tokenInfo.revokedAt, null);
+    assert.ok(!("tokenHash" in tokenInfo));
+    assert.ok(!("hash" in tokenInfo));
+
+    const list = await listApiTokens(authUser, store);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].prefix, tokenInfo.prefix);
+
+    await revokeApiToken(authUser, tokenInfo.id, store);
+    assert.ok((await listApiTokens(authUser, store))[0].revokedAt);
+    await assert.rejects(() => revokeApiToken(authUser, "nope", store), (e: any) => e.code === "TOKEN_NOT_FOUND");
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.DEVFLOW_AUTH;
+    else process.env.DEVFLOW_AUTH = prev;
+    resetAuthMode();
+  }
+});
+
+test("管理员重置密码：角色矩阵（admin 不可重置 owner/admin，owner 可）", async () => {
+  const prev = process.env.DEVFLOW_AUTH;
+  process.env.DEVFLOW_AUTH = "on";
+  resetAuthMode();
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-reset-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "r.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const owner = store.createUser({ username: "owner", displayName: "O", passwordHash: hashPassword("password123") });
+    const admin = store.createUser({ username: "admin", displayName: "A", passwordHash: hashPassword("password123") });
+    const member = store.createUser({ username: "member", displayName: "M", passwordHash: hashPassword("password123") });
+    store.addMember("t1", owner.id, "owner");
+    store.addMember("t1", admin.id, "admin");
+    store.addMember("t1", member.id, "member");
+
+    const ownerAuth = { id: owner.id, username: owner.username, displayName: owner.displayName, teamId: "t1", role: "owner" as TeamRole };
+    const adminAuth = { id: admin.id, username: admin.username, displayName: admin.displayName, teamId: "t1", role: "admin" as TeamRole };
+
+    // admin 不能重置 owner
+    await assert.rejects(() => resetMemberPassword(adminAuth, "t1", owner.id, { password: "newpassword1" }, store), (e: any) => e.code === "OWNER_IMMUTABLE");
+    // admin 不能重置 admin（含自己）
+    await assert.rejects(() => resetMemberPassword(adminAuth, "t1", admin.id, { password: "newpassword1" }, store), (e: any) => e.code === "ADMIN_IMMUTABLE");
+    // admin 可重置 member
+    await resetMemberPassword(adminAuth, "t1", member.id, { password: "newpassword1" }, store);
+    assert.equal(verifyPassword("newpassword1", store.getUserById(member.id)!.passwordHash), true);
+    // owner 不能重置自己
+    await assert.rejects(() => resetMemberPassword(ownerAuth, "t1", owner.id, { password: "newpassword2" }, store), (e: any) => e.code === "OWNER_IMMUTABLE");
+    // owner 可重置 admin
+    await resetMemberPassword(ownerAuth, "t1", admin.id, { password: "newpassword2" }, store);
+    assert.equal(verifyPassword("newpassword2", store.getUserById(admin.id)!.passwordHash), true);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.DEVFLOW_AUTH;
+    else process.env.DEVFLOW_AUTH = prev;
+    resetAuthMode();
+  }
+});
+
+test("管理员重置密码：弱口令 400、成功后旧会话/API Token 失效并写审计", async () => {
+  const prev = process.env.DEVFLOW_AUTH;
+  process.env.DEVFLOW_AUTH = "on";
+  resetAuthMode();
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-reset2-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "r2.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const owner = store.createUser({ username: "owner", displayName: "O", passwordHash: hashPassword("password123") });
+    const member = store.createUser({ username: "member", displayName: "M", passwordHash: hashPassword("password123") });
+    store.addMember("t1", owner.id, "owner");
+    store.addMember("t1", member.id, "member");
+    const ownerAuth = { id: owner.id, username: owner.username, displayName: owner.displayName, teamId: "t1", role: "owner" as TeamRole };
+
+    await assert.rejects(() => resetMemberPassword(ownerAuth, "t1", member.id, { password: "short" }, store), (e: any) => e.code === "PASSWORD_TOO_SHORT");
+
+    const { rawToken, record } = createSession(member.id, new Date().toISOString());
+    store.createSession(record);
+    const api = generateApiToken();
+    store.createToken({ userId: member.id, teamId: "t1", name: "x", tokenHash: api.tokenHash, prefix: api.prefix });
+
+    await resetMemberPassword(ownerAuth, "t1", member.id, { password: "newpassword9" }, store);
+
+    assert.equal(verifyPassword("newpassword9", store.getUserById(member.id)!.passwordHash), true);
+    assert.equal(await resolveUserFromToken(store, rawToken), null); // 旧会话失效
+    assert.equal(await resolveUserFromApiToken(store, api.rawToken), null); // 旧 API Token 失效
+    const audit = store.listAudit().find((a) => a.action === "member.password_reset" && a.targetId === member.id);
+    assert.ok(audit);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.DEVFLOW_AUTH;
+    else process.env.DEVFLOW_AUTH = prev;
+    resetAuthMode();
+  }
+});
+
+test("移除成员：撤销其 API Token 与会话，重加后旧凭据仍无效", async () => {
+  const prev = process.env.DEVFLOW_AUTH;
+  process.env.DEVFLOW_AUTH = "on";
+  resetAuthMode();
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-remove-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "r.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const owner = store.createUser({ username: "owner", displayName: "O", passwordHash: hashPassword("password123") });
+    const member = store.createUser({ username: "member", displayName: "M", passwordHash: hashPassword("password123") });
+    store.addMember("t1", owner.id, "owner");
+    store.addMember("t1", member.id, "member");
+    const ownerAuth = { id: owner.id, username: owner.username, displayName: owner.displayName, teamId: "t1", role: "owner" as TeamRole };
+
+    const api = generateApiToken();
+    store.createToken({ userId: member.id, teamId: "t1", name: "x", tokenHash: api.tokenHash, prefix: api.prefix });
+    const { rawToken, record } = createSession(member.id, now);
+    store.createSession(record);
+    assert.ok(await resolveUserFromApiToken(store, api.rawToken)); // 移除前有效
+
+    await removeMemberAs(ownerAuth, "t1", member.id, store);
+
+    assert.equal(store.findActiveTokenByHash(api.tokenHash), null); // 已撤销
+    assert.equal(await resolveUserFromToken(store, rawToken), null); // 会话已删除
+    store.addMember("t1", member.id, "member"); // 重新加入
+    assert.equal(await resolveUserFromApiToken(store, api.rawToken), null); // 旧 Token 死不复生
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.DEVFLOW_AUTH;
+    else process.env.DEVFLOW_AUTH = prev;
+    resetAuthMode();
+  }
+});
+
+test("API Token：last_used_at 60 秒内节流回写", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-throttle-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "t.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+
+    const api = generateApiToken();
+    store.createToken({ userId: user.id, teamId: "t1", name: "n", tokenHash: api.tokenHash, prefix: api.prefix });
+    await resolveUserFromApiToken(store, api.rawToken);
+    const first = store.listTokens(user.id)[0].lastUsedAt;
+    assert.ok(first);
+    await new Promise((r) => setTimeout(r, 5));
+    await resolveUserFromApiToken(store, api.rawToken);
+    assert.equal(store.listTokens(user.id)[0].lastUsedAt, first); // 60 秒内不回写
+
+    // 手动拨回 61 秒前 → 再次解析应回写
+    const oldIso = new Date(Date.now() - 61_000).toISOString();
+    db.prepare(`UPDATE api_tokens SET last_used_at = ? WHERE id = ?`).run(oldIso, store.listTokens(user.id)[0].id);
+    await resolveUserFromApiToken(store, api.rawToken);
+    const refreshed = store.listTokens(user.id)[0].lastUsedAt;
+    assert.ok(refreshed);
+    assert.notEqual(refreshed, oldIso);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("API Token：expiresInDays 校验与过期拒绝", async () => {
+  const prev = process.env.DEVFLOW_AUTH;
+  process.env.DEVFLOW_AUTH = "on";
+  resetAuthMode();
+  const root = mkdtempSync(path.join(tmpdir(), "devflow-expiry-"));
+  try {
+    const db = new DatabaseSync(path.join(root, "e.db"));
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(IDENTITY_SCHEMA_SQL);
+    const now = new Date().toISOString();
+    db.prepare(`INSERT INTO teams (id,name,slug,created_at,updated_at) VALUES ('t1','默认团队','default',?,?)`).run(now, now);
+    const store = new SqliteIdentityStore(db);
+    const user = store.createUser({ username: "alice", displayName: "Alice", passwordHash: "phc" });
+    store.addMember("t1", user.id, "owner");
+    const authUser = { id: user.id, username: user.username, displayName: user.displayName, teamId: "t1", role: "owner" as TeamRole };
+
+    await assert.rejects(() => createApiToken(authUser, { name: "x", expiresInDays: 0 }, store), (e: any) => e.code === "INVALID_TOKEN_EXPIRES");
+    await assert.rejects(() => createApiToken(authUser, { name: "x", expiresInDays: 366 }, store), (e: any) => e.code === "INVALID_TOKEN_EXPIRES");
+    await assert.rejects(() => createApiToken(authUser, { name: "x", expiresInDays: 1.5 }, store), (e: any) => e.code === "INVALID_TOKEN_EXPIRES");
+
+    const { rawToken, tokenInfo } = await createApiToken(authUser, { name: "x", expiresInDays: 30 }, store);
+    assert.ok(tokenInfo.expiresAt);
+    assert.ok(await resolveUserFromApiToken(store, rawToken)); // 未过期可用
+
+    db.prepare(`UPDATE api_tokens SET expires_at = ? WHERE id = ?`).run(
+      new Date(Date.now() - 1000).toISOString(),
+      tokenInfo.id,
+    );
+    assert.equal(await resolveUserFromApiToken(store, rawToken), null); // 过期拒绝
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    if (prev === undefined) delete process.env.DEVFLOW_AUTH;
+    else process.env.DEVFLOW_AUTH = prev;
+    resetAuthMode();
+  }
+});
+
 test("运维 schema：迁移建表 + 幂等 + team 索引", () => {
   const db = new DatabaseSync(":memory:");
   try {
@@ -1706,7 +2095,7 @@ test("运维 schema：迁移建表 + 幂等 + team 索引", () => {
     migrateOps(db); // 幂等：再迁移不报错
     const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table'`).all() as any[])
       .map((r) => String(r.name));
-    for (const t of ["servers", "server_checks", "alerts", "ops_audit"]) {
+    for (const t of ["servers", "server_checks", "alerts", "ops_audit", "ops_webhooks"]) {
       assert.ok(tables.includes(t), `缺表 ${t}`);
     }
     const indexes = (db.prepare(`SELECT name FROM sqlite_master WHERE type='index'`).all() as any[])
@@ -1718,6 +2107,7 @@ test("运维 schema：迁移建表 + 幂等 + team 索引", () => {
       "idx_alerts_server",
       "idx_alerts_status",
       "idx_ops_audit_time",
+      "idx_ops_webhooks_team",
     ]) {
       assert.ok(indexes.includes(i), `缺索引 ${i}`);
     }
@@ -2178,6 +2568,313 @@ test("运维服务：update/delete 审计记录真实 actor", () => {
     assert.equal(rows.find((r) => r.action === "server.delete").actor, "alice");
   } finally {
     sched.stop();
+    db.close();
+  }
+});
+
+test("运维 webhook：URL 校验（http/https、无凭据、端口白名单）", () => {
+  assert.doesNotThrow(() => validateWebhookUrl("http://127.0.0.1:8080/hook"));
+  assert.doesNotThrow(() => validateWebhookUrl("https://example.com/hook"));
+  assert.throws(() => validateWebhookUrl("ftp://x/hook"), (e: any) => e.code === "INVALID_URL");
+  assert.throws(() => validateWebhookUrl("not-a-url"), (e: any) => e.code === "INVALID_URL");
+  assert.throws(() => validateWebhookUrl("http://user:pw@127.0.0.1/hook"), (e: any) => e.code === "INVALID_URL");
+  // 与 checker 相同的端口白名单
+  const prev = process.env.OPS_ALLOWED_PORTS;
+  process.env.OPS_ALLOWED_PORTS = "80,443";
+  try {
+    assert.throws(() => validateWebhookUrl("http://127.0.0.1:8080/hook"), (e: any) => e.code === "INVALID_URL");
+    assert.doesNotThrow(() => validateWebhookUrl("http://127.0.0.1:80/hook"));
+  } finally {
+    if (prev === undefined) delete process.env.OPS_ALLOWED_PORTS;
+    else process.env.OPS_ALLOWED_PORTS = prev;
+  }
+});
+
+test("运维 webhook：CRUD、事件校验与 secret 不透出", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;"); // webhook 表 FK 引用 teams，测试库不建身份表
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const sched = new OpsScheduler();
+    const svc = new OpsService({ store, checker: new HttpServerChecker(), clock: SystemClock, scheduler: sched });
+
+    assert.throws(() => svc.createWebhook("local", { teamId: "local", name: "", url: "http://x" }, "me"), (e: any) => e.code === "NAME_REQUIRED");
+    assert.throws(() => svc.createWebhook("local", { teamId: "local", name: "w", url: "ftp://x" }, "me"), (e: any) => e.code === "INVALID_URL");
+    assert.throws(() => svc.createWebhook("local", { teamId: "local", name: "w", url: "http://x", events: ["bad"] as any }, "me"), (e: any) => e.code === "INVALID_EVENTS");
+
+    const w = svc.createWebhook("local", { teamId: "local", name: "w", url: "http://127.0.0.1:1/hook", secret: "s3cret" }, "me");
+    assert.equal(w.hasSecret, true);
+    assert.ok(!("secret" in (w as any)));
+    assert.deepEqual(w.events, ["alert.opened", "alert.escalated", "alert.resolved"]);
+
+    // 落库保留明文 secret（仅供 dispatch），列表视图只透出 hasSecret
+    assert.equal(store.getWebhook("local", w.id)!.secret, "s3cret");
+    assert.equal(svc.listWebhooks("local")[0].hasSecret, true);
+
+    const updated = svc.updateWebhook("local", w.id, { enabled: false, events: ["alert.opened"] }, "me");
+    assert.equal(updated.enabled, false);
+    assert.deepEqual(updated.events, ["alert.opened"]);
+    assert.equal(store.listEnabledWebhooks("local").length, 0); // 停用后不再列出
+
+    // 清除 secret
+    const cleared = svc.updateWebhook("local", w.id, { secret: "" }, "me");
+    assert.equal(cleared.hasSecret, false);
+    assert.equal(store.getWebhook("local", w.id)!.secret, undefined);
+
+    // 团队隔离
+    assert.equal(store.getWebhook("team-b", w.id), null);
+
+    svc.deleteWebhook("local", w.id, "me");
+    assert.equal(store.getWebhook("local", w.id), null);
+    assert.throws(() => svc.deleteWebhook("local", w.id, "me"), (e: any) => e.code === "WEBHOOK_NOT_FOUND");
+  } finally {
+    db.close();
+  }
+});
+
+test("运维 webhook：新开告警推送本地接收器并带 HMAC 签名", async () => {
+  const rx = startWebhookReceiver();
+  await rx.listen();
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const down: CheckResult = { status: "down", httpStatus: null, latencyMs: null, error: "连接拒绝" };
+    const svc = new OpsService({ store, checker: new ScriptedChecker([down, down, down]), clock: SystemClock, scheduler: sched });
+    const server = store.createServer({ teamId: "local", name: "s1", baseUrl: "http://127.0.0.1:1" });
+    svc.createWebhook("local", { teamId: "local", name: "w", url: `http://127.0.0.1:${rx.port()}/hook`, secret: "s3cret" }, "me");
+
+    for (let i = 0; i < 3; i++) await svc.runCheckServer(server);
+    await waitFor(() => rx.received.length >= 1);
+    // 审计在 fetch 响应后写入；确保审计落库再断言
+    await waitFor(() => Number((db.prepare(`SELECT COUNT(*) AS n FROM ops_audit WHERE action='webhook.sent'`).get() as any).n) >= 1);
+
+    assert.equal(rx.received.length, 1);
+    const { body, headers, payload } = rx.received[0];
+    assert.equal(payload.event, "alert.opened");
+    assert.equal(payload.serverName, "s1");
+    assert.equal(payload.alertType, "down");
+    assert.equal(headers["x-devflow-signature"], `sha256=${hmacSha256("s3cret", body)}`);
+  } finally {
+    sched.stop();
+    await rx.close();
+    db.close();
+  }
+});
+
+test("运维 webhook：禁用 webhook 不推送", async () => {
+  const rx = startWebhookReceiver();
+  await rx.listen();
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const down: CheckResult = { status: "down", httpStatus: null, latencyMs: null, error: "x" };
+    const svc = new OpsService({ store, checker: new ScriptedChecker([down, down, down]), clock: SystemClock, scheduler: sched });
+    const server = store.createServer({ teamId: "local", name: "s1", baseUrl: "http://127.0.0.1:1" });
+    svc.createWebhook("local", { teamId: "local", name: "w", url: `http://127.0.0.1:${rx.port()}/hook`, enabled: false }, "me");
+
+    for (let i = 0; i < 3; i++) await svc.runCheckServer(server);
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(rx.received.length, 0);
+  } finally {
+    sched.stop();
+    await rx.close();
+    db.close();
+  }
+});
+
+test("运维 webhook：不可达 webhook 不破坏检查（审计 webhook.failed）", async () => {
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const down: CheckResult = { status: "down", httpStatus: null, latencyMs: null, error: "x" };
+    const svc = new OpsService({ store, checker: new ScriptedChecker([down, down, down]), clock: SystemClock, scheduler: sched });
+    const server = store.createServer({ teamId: "local", name: "s1", baseUrl: "http://127.0.0.1:1" });
+    svc.createWebhook("local", { teamId: "local", name: "w", url: "http://127.0.0.1:1/hook" }, "me");
+
+    for (let i = 0; i < 3; i++) {
+      const r = await svc.runCheckServer(server);
+      assert.ok(r && r.check.status === "down"); // 检查不受 webhook 失败影响
+    }
+    await waitFor(() => Number((db.prepare(`SELECT COUNT(*) AS n FROM ops_audit WHERE action='webhook.failed'`).get() as any).n) >= 1);
+    assert.equal(store.getOpenAlert(server.id, "down")?.status, "open");
+  } finally {
+    sched.stop();
+    db.close();
+  }
+});
+
+test("运维 webhook：告警恢复推送 alert.resolved", async () => {
+  const rx = startWebhookReceiver();
+  await rx.listen();
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const down: CheckResult = { status: "down", httpStatus: null, latencyMs: null, error: "x" };
+    const up: CheckResult = { status: "up", httpStatus: 200, latencyMs: 5 };
+    const svc = new OpsService({ store, checker: new ScriptedChecker([down, down, down, up]), clock: SystemClock, scheduler: sched });
+    const server = store.createServer({ teamId: "local", name: "s1", baseUrl: "http://127.0.0.1:1" });
+    svc.createWebhook("local", { teamId: "local", name: "w", url: `http://127.0.0.1:${rx.port()}/hook` }, "me");
+
+    for (let i = 0; i < 4; i++) await svc.runCheckServer(server);
+    await waitFor(() => rx.received.length >= 2);
+
+    const events = rx.received.map((r) => r.payload.event);
+    assert.ok(events.includes("alert.opened"));
+    assert.ok(events.includes("alert.resolved"));
+  } finally {
+    sched.stop();
+    await rx.close();
+    db.close();
+  }
+});
+
+test("运维统计：up/down/timeout 计数与延迟平均/P95", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "s", baseUrl: "http://127.0.0.1:1" });
+    const since = "2026-12-10T00:00:00.000Z";
+    const t = (sec: number) => new Date(Date.parse(since) + sec * 1000).toISOString();
+    const latencies = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+    latencies.forEach((l, i) => store.insertCheck(s.id, { status: "up", httpStatus: 200, latencyMs: l }, t(i)));
+    store.insertCheck(s.id, { status: "down", httpStatus: 500, latencyMs: 5 }, t(11));
+    store.insertCheck(s.id, { status: "down", httpStatus: null, latencyMs: null }, t(12));
+    store.insertCheck(s.id, { status: "timeout", httpStatus: null, latencyMs: null }, t(13));
+
+    const stats = store.serverStats(s.id, since);
+    assert.equal(stats.total, 13);
+    assert.equal(stats.up, 10);
+    assert.equal(stats.down, 2);
+    assert.equal(stats.timeout, 1);
+    assert.equal(stats.uptimePct, Math.round((10 / 13) * 10000) / 100);
+    assert.equal(stats.avgLatencyMs, Math.round((latencies.reduce((a, b) => a + b, 0) + 5) / 11));
+    assert.equal(stats.p95LatencyMs, 100); // 排序后第 11/11 个
+  } finally {
+    db.close();
+  }
+});
+
+test("运维统计：窗口过滤（since 之后才计入）与空窗口", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const s = store.createServer({ teamId: "local", name: "s", baseUrl: "http://127.0.0.1:1" });
+    const base = Date.parse("2026-12-10T00:00:00.000Z");
+    store.insertCheck(s.id, { status: "up", httpStatus: 200, latencyMs: 10 }, new Date(base - 1000).toISOString());
+    store.insertCheck(s.id, { status: "down", httpStatus: null, latencyMs: null }, new Date(base + 1000).toISOString());
+    const since = new Date(base).toISOString();
+
+    const stats = store.serverStats(s.id, since);
+    assert.equal(stats.total, 1);
+    assert.equal(stats.down, 1);
+    assert.equal(stats.uptimePct, 0);
+    assert.equal(stats.avgLatencyMs, null);
+
+    const empty = store.serverStats("nope", since);
+    assert.equal(empty.total, 0);
+    assert.equal(empty.uptimePct, 0);
+    assert.equal(empty.avgLatencyMs, null);
+    assert.equal(empty.p95LatencyMs, null);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维统计：跨团队 404、窗口解析与响应形状", () => {
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const svc = new OpsService({ store, checker: new HttpServerChecker(), clock: SystemClock, scheduler: sched });
+    const s = store.createServer({ teamId: "local", name: "s", baseUrl: "http://127.0.0.1:1" });
+    const since = new Date().toISOString();
+
+    const stats = svc.getServerStats("local", s.id, since);
+    assert.deepEqual(
+      Object.keys(stats).sort(),
+      ["avgLatencyMs", "down", "p95LatencyMs", "since", "timeout", "total", "up", "uptimePct"].sort(),
+    );
+    assert.equal(stats.since, since);
+    assert.throws(() => svc.getServerStats("team-b", s.id, since), (e: any) => e.code === "SERVER_NOT_FOUND");
+
+    assert.equal(parseStatsWindow("7d").window, "7d");
+    assert.equal(parseStatsWindow("30d").window, "30d");
+    assert.equal(parseStatsWindow("bogus").window, "24h");
+    assert.equal(parseStatsWindow(null).window, "24h");
+    assert.equal(parseStatsWindow("__proto__").window, "24h");
+    assert.equal(parseStatsWindow("constructor").window, "24h");
+    assert.ok(parseStatsWindow("7d").sinceIso < new Date().toISOString());
+  } finally {
+    sched.stop();
+    db.close();
+  }
+});
+
+test("运维 webhook：auth-off 本地团队满足 FK（foreign_keys=ON 可建 webhook）", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    // 默认 foreign_keys=ON；建最小 flow 表 + 身份表（含 local 团队）+ ops 表（ops_webhooks FK teams）
+    db.exec(`CREATE TABLE requirements (id TEXT PRIMARY KEY, title TEXT, team_id TEXT, owner_user_id TEXT);`);
+    migrateIdentity(db);
+    migrateOps(db);
+    const store = new SqliteOpsStore(db);
+    const sched = new OpsScheduler();
+    const svc = new OpsService({ store, checker: new HttpServerChecker(), clock: SystemClock, scheduler: sched });
+
+    const w = svc.createWebhook("local", { teamId: "local", name: "w", url: "http://127.0.0.1:1/hook" }, "me");
+    assert.equal(w.teamId, "local");
+    assert.ok(store.getWebhook("local", w.id));
+    assert.equal(store.getWebhook("other", w.id), null);
+  } finally {
+    db.close();
+  }
+});
+
+test("运维 webhook：重定向（302）视为失败且不跟随", async () => {
+  let requests = 0;
+  const http = createHttpServer((_req, res) => {
+    requests += 1;
+    res.writeHead(302, { Location: "http://127.0.0.1:1/evil" });
+    res.end();
+  });
+  await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+  const db = new DatabaseSync(":memory:");
+  const sched = new OpsScheduler();
+  try {
+    db.exec("PRAGMA foreign_keys = OFF;");
+    db.exec(OPS_SCHEMA_SQL);
+    const store = new SqliteOpsStore(db);
+    const down: CheckResult = { status: "down", httpStatus: null, latencyMs: null, error: "x" };
+    const svc = new OpsService({ store, checker: new ScriptedChecker([down, down, down]), clock: SystemClock, scheduler: sched });
+    const server = store.createServer({ teamId: "local", name: "s1", baseUrl: "http://127.0.0.1:1" });
+    const port = (http.address() as { port: number }).port;
+    svc.createWebhook("local", { teamId: "local", name: "w", url: `http://127.0.0.1:${port}/hook` }, "me");
+
+    for (let i = 0; i < 3; i++) await svc.runCheckServer(server);
+    await waitFor(() => Number((db.prepare(`SELECT COUNT(*) AS n FROM ops_audit WHERE action='webhook.failed'`).get() as any).n) >= 1);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(requests, 1); // 不跟随重定向：只发了一次请求
+    const failed = (db.prepare(`SELECT detail FROM ops_audit WHERE action='webhook.failed'`).get() as any) as { detail: string };
+    assert.match(failed.detail, /HTTP 302/);
+  } finally {
+    sched.stop();
+    await new Promise<void>((r) => http.close(() => r()));
     db.close();
   }
 });

@@ -58,3 +58,20 @@ export function serializeCookie(raw: string, secure: boolean): string {
 export function clearCookie(): string {
   return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
 }
+
+// ===== API Token =====
+// 格式：dvf_ + 32 随机字节 base64url；库里只存 SHA-256(raw) hex，raw 仅在创建时返回一次。
+export const API_TOKEN_PREFIX = "dvf_";
+
+export function generateApiToken(): { rawToken: string; tokenHash: string; prefix: string } {
+  const rawToken = `${API_TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+  return {
+    rawToken,
+    tokenHash: hashApiToken(rawToken),
+    prefix: rawToken.slice(0, 12),
+  };
+}
+
+export function hashApiToken(raw: string): string {
+  return hashToken(raw);
+}

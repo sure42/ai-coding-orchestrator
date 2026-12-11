@@ -135,6 +135,37 @@ async function main() {
   );
   console.log("✓ 错误口令登录（401）");
 
+  // API Token：创建 → Bearer 访问 me → 撤销 → 401
+  const createdToken = await expectStatus(
+    "/api/tokens",
+    { method: "POST", body: JSON.stringify({ name: "冒烟 token" }) },
+    201,
+  );
+  if (!createdToken.token || !String(createdToken.token).startsWith("dvf_")) {
+    throw new Error(`创建 Token 未返回 raw token：${JSON.stringify(createdToken)}`);
+  }
+  console.log(`✓ 创建 API Token（prefix ${createdToken.tokenInfo.prefix}）`);
+
+  const bearerMe = await expectStatus(
+    "/api/auth/me",
+    { headers: { Authorization: `Bearer ${createdToken.token}` } },
+    200,
+  );
+  if (bearerMe.user.username !== adminUsername) {
+    throw new Error(`Bearer 身份解析错误：${JSON.stringify(bearerMe)}`);
+  }
+  console.log("✓ Bearer 访问 /api/auth/me 解析身份");
+
+  await expectStatus(`/api/tokens/${createdToken.tokenInfo.id}`, { method: "DELETE" }, 200);
+  console.log("✓ 撤销 API Token");
+
+  await expectStatus(
+    "/api/auth/me",
+    { headers: { Authorization: `Bearer ${createdToken.token}` } },
+    401,
+  );
+  console.log("✓ 已撤销 Token 访问 me（401）");
+
   console.log("\nAuth-on 冒烟通过 ✅");
 }
 

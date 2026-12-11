@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { AppShell, PageHeader } from "@/app/components/AppShell";
-import { Spinner } from "@/app/components/ui";
+import { Spinner, formatDateTime } from "@/app/components/ui";
 
 type Config = {
   adapter: string;
@@ -202,6 +202,8 @@ export default function SettingsPage() {
             </div>
           </section>
 
+          <ApiTokenSection />
+
           <VerificationCommandsEditor />
 
           <section className="panel settings-foot">
@@ -233,6 +235,189 @@ export default function SettingsPage() {
         </div>
       )}
     </AppShell>
+  );
+}
+
+type TokenInfo = {
+  id: string;
+  name: string;
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+};
+
+function ApiTokenSection() {
+  const [authOn, setAuthOn] = useState<boolean | null>(null);
+  const [tokens, setTokens] = useState<TokenInfo[]>([]);
+  const [name, setName] = useState("");
+  const [expiresInDays, setExpiresInDays] = useState<number | undefined>(undefined);
+  const [creating, setCreating] = useState(false);
+  const [rawToken, setRawToken] = useState("");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  async function load() {
+    try {
+      const statusRes = await fetch("/api/auth/status");
+      const status = await statusRes.json();
+      if (status.authMode !== "on") {
+        setAuthOn(false);
+        return;
+      }
+      setAuthOn(true);
+      const res = await fetch("/api/tokens");
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error ?? "读取 Token 失败");
+      setTokens(d.tokens ?? []);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  async function create() {
+    setCreating(true);
+    setError("");
+    setNotice("");
+    setRawToken("");
+    try {
+      const res = await fetch("/api/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, expiresInDays }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error ?? "创建失败");
+      setRawToken(d.token);
+      setName("");
+      load();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function revoke(t: TokenInfo) {
+    if (!window.confirm(`确定撤销 Token「${t.name}」？`)) return;
+    setError("");
+    setNotice("");
+    const res = await fetch(`/api/tokens/${t.id}`, { method: "DELETE" });
+    const d = await res.json();
+    if (!res.ok) return setError(d.error ?? "撤销失败");
+    setNotice(`已撤销 Token「${t.name}」`);
+    load();
+  }
+
+  if (authOn === null) return <Spinner label="读取 API Token…" />;
+
+  if (authOn === false) {
+    return (
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <p className="panel-title">API Token</p>
+            <p className="panel-note">身份认证未启用（DEVFLOW_AUTH=off）。</p>
+          </div>
+        </div>
+        <p className="panel-note">
+          以 <code>DEVFLOW_AUTH=on</code> 启动后，可在此创建用于脚本 / CLI 调用的 API Token。
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <div>
+          <p className="panel-title">API Token</p>
+          <p className="panel-note">
+            用于脚本 / CLI 调用（Authorization: Bearer）。完整 token 仅在创建时展示一次。
+          </p>
+        </div>
+        <div className="team-add">
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Token 名称"
+            aria-label="Token 名称"
+          />
+          <select
+            value={expiresInDays ?? ""}
+            onChange={(e) => setExpiresInDays(e.target.value ? Number(e.target.value) : undefined)}
+            aria-label="Token 有效期"
+          >
+            <option value="">永不过期</option>
+            <option value="30">30 天</option>
+            <option value="90">90 天</option>
+            <option value="365">365 天</option>
+          </select>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={creating || !name.trim()}
+            onClick={create}
+          >
+            {creating ? "创建中…" : "创建 Token"}
+          </button>
+        </div>
+      </div>
+      {error ? <p className="form-error">{error}</p> : null}
+      {notice ? <p className="form-notice">{notice}</p> : null}
+      {rawToken ? (
+        <div className="token-reveal">
+          <p className="mini-heading">新 Token（仅此一次，请复制保存）</p>
+          <code className="token-raw">{rawToken}</code>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={() => {
+              void navigator.clipboard?.writeText(rawToken);
+            }}
+          >
+            复制
+          </button>
+        </div>
+      ) : null}
+      {tokens.length === 0 ? (
+        <p className="panel-note">还没有 API Token。</p>
+      ) : (
+        <div className="member-table">
+          <div className="member-row member-head">
+            <span>名称</span>
+            <span>前缀</span>
+            <span>最后使用</span>
+            <span>过期</span>
+            <span>状态</span>
+            <span />
+          </div>
+          {tokens.map((t) => (
+            <div key={t.id} className="member-row">
+              <span className="member-username">{t.name}</span>
+              <span>
+                <code>{t.prefix}</code>
+              </span>
+              <span className="member-time">{formatDateTime(t.lastUsedAt ?? undefined) || "从未使用"}</span>
+              <span className="member-time">{t.expiresAt ? formatDateTime(t.expiresAt) : "永不过期"}</span>
+              <span>{t.revokedAt ? "已撤销" : "有效"}</span>
+              <span>
+                {t.revokedAt ? null : (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => revoke(t)}>
+                    撤销
+                  </button>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 

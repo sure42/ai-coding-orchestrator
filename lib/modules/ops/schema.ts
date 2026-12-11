@@ -64,6 +64,20 @@ export const OPS_SCHEMA_SQL = `
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_ops_audit_time ON ops_audit(created_at);
+
+  CREATE TABLE IF NOT EXISTS ops_webhooks (
+    id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    secret TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    events TEXT NOT NULL DEFAULT '["alert.opened","alert.escalated","alert.resolved"]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_ops_webhooks_team ON ops_webhooks(team_id, enabled);
 `;
 
 /** 建表（幂等）。 */

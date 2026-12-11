@@ -8,20 +8,34 @@ import {
   AlertStatus,
   Clock,
   CreateServerInput,
+  CreateWebhookInput,
   OpsStore,
   OpsSummary,
+  OpsWebhookEvent,
+  OpsWebhookView,
   PatchServerInput,
+  PatchWebhookInput,
   Server,
   ServerAlert,
   ServerCheck,
   ServerChecker,
+  ServerStats,
   SystemClock,
 } from "../../core/ports";
 import { evaluateAlerts } from "./alerts";
 import { HttpServerChecker, resolveHealthUrl } from "./checker";
-import { ALERT_TTL_DAYS, KEEP_CHECKS, MIN_INTERVAL_SEC } from "./constants";
+import {
+  ALERT_TTL_DAYS,
+  DEFAULT_STATS_WINDOW,
+  DEFAULT_WEBHOOK_EVENTS,
+  KEEP_CHECKS,
+  MIN_INTERVAL_SEC,
+  STATS_WINDOW_MS,
+  WEBHOOK_EVENTS,
+} from "./constants";
 import { getOpsScheduler, noopScheduler, SchedulerPort } from "./scheduler";
 import { SqliteOpsStore } from "./store";
+import { dispatchWebhooks, maskWebhook, sanitizeWebhookUrl, validateWebhookUrl, webhookEventType } from "./webhooks";
 
 export interface OpsServiceDeps {
   store: OpsStore;
@@ -127,6 +141,11 @@ export class OpsService {
       const now = this.deps.clock.nowIso();
       const check = this.deps.store.insertCheck(server.id, result, now);
       const alerts = evaluateAlerts(this.deps.store, server, check, now);
+      // 通知 best-effort：fire-and-forget，永不阻塞/破坏检查响应
+      const webhookEvents = alerts
+        .map((a) => ({ type: webhookEventType(a), alert: a, server }))
+        .filter((e): e is { type: OpsWebhookEvent; alert: ServerAlert; server: Server } => e.type !== null);
+      if (webhookEvents.length) void dispatchWebhooks(this.deps.store, server.teamId, webhookEvents);
       if (opts?.manual) {
         this.deps.store.audit(
           server.teamId,
@@ -174,6 +193,72 @@ export class OpsService {
     return this.deps.store.summary(teamId);
   }
 
+  // ===== Webhooks =====
+
+  listWebhooks(teamId: string): OpsWebhookView[] {
+    return this.deps.store.listWebhooks(teamId).map(maskWebhook);
+  }
+
+  createWebhook(teamId: string, input: CreateWebhookInput, actor: string): OpsWebhookView {
+    const name = String(input.name ?? "").trim();
+    if (!name) throw new DevflowError("Webhook 名称不能为空", 400, "NAME_REQUIRED");
+    const url = validateWebhookUrl(input.url ?? "");
+    const events = normalizeWebhookEvents(input.events);
+    const created = this.deps.store.createWebhook({ teamId, name, url, secret: input.secret, enabled: input.enabled, events });
+    this.deps.store.audit(teamId, actor, "webhook.create", "webhook", created.id, name);
+    return maskWebhook(created);
+  }
+
+  updateWebhook(teamId: string, id: string, patch: PatchWebhookInput, actor: string): OpsWebhookView {
+    const existing = this.deps.store.getWebhook(teamId, id);
+    if (!existing) throw new DevflowError("Webhook 不存在", 404, "WEBHOOK_NOT_FOUND");
+    const p: PatchWebhookInput = {};
+    if (patch.name !== undefined) {
+      const name = String(patch.name ?? "").trim();
+      if (!name) throw new DevflowError("Webhook 名称不能为空", 400, "NAME_REQUIRED");
+      p.name = name;
+    }
+    if (patch.url !== undefined) p.url = validateWebhookUrl(patch.url);
+    if (patch.secret !== undefined) {
+      const s = typeof patch.secret === "string" ? patch.secret.trim() : patch.secret;
+      p.secret = s ? s : null; // 空串清除 secret
+    }
+    if (patch.enabled !== undefined) p.enabled = !!patch.enabled;
+    if (patch.events !== undefined) p.events = normalizeWebhookEvents(patch.events);
+    const updated = this.deps.store.updateWebhook(teamId, id, p);
+    this.deps.store.audit(
+      teamId,
+      actor,
+      "webhook.update",
+      "webhook",
+      id,
+      JSON.stringify({
+        name: p.name,
+        url: p.url !== undefined ? sanitizeWebhookUrl(p.url) : undefined,
+        enabled: p.enabled,
+        events: p.events,
+        secret: p.secret !== undefined ? (p.secret ? "set" : "cleared") : undefined,
+      }),
+    );
+    return maskWebhook(updated);
+  }
+
+  deleteWebhook(teamId: string, id: string, actor: string): void {
+    const existing = this.deps.store.getWebhook(teamId, id);
+    if (!existing) throw new DevflowError("Webhook 不存在", 404, "WEBHOOK_NOT_FOUND");
+    this.deps.store.deleteWebhook(teamId, id);
+    this.deps.store.audit(teamId, actor, "webhook.delete", "webhook", id, existing.name);
+  }
+
+  // ===== Stats =====
+
+  getServerStats(teamId: string, serverId: string, sinceIso: string): ServerStats {
+    if (!this.deps.store.getServer(teamId, serverId)) {
+      throw new DevflowError("服务器不存在", 404, "SERVER_NOT_FOUND");
+    }
+    return this.deps.store.serverStats(serverId, sinceIso);
+  }
+
   private validateInterval(v?: number): void {
     if (v == null) return;
     if (!Number.isInteger(v) || v < MIN_INTERVAL_SEC) {
@@ -201,6 +286,30 @@ export class OpsService {
       throw new DevflowError("延迟告警阈值必须在 0-600000 毫秒之间", 400, "INVALID_LATENCY_WARN");
     }
   }
+}
+
+/** 规范化事件订阅：缺省=全部；未知事件抛 400 INVALID_EVENTS；去重保序。 */
+function normalizeWebhookEvents(raw: unknown): OpsWebhookEvent[] {
+  if (raw === undefined) return [...DEFAULT_WEBHOOK_EVENTS] as OpsWebhookEvent[];
+  if (!Array.isArray(raw)) throw new DevflowError("events 必须是数组", 400, "INVALID_EVENTS");
+  const out: OpsWebhookEvent[] = [];
+  for (const e of raw) {
+    const s = String(e);
+    if (!(WEBHOOK_EVENTS as readonly string[]).includes(s)) {
+      throw new DevflowError(`未知事件 ${s}`, 400, "INVALID_EVENTS");
+    }
+    if (!out.includes(s as OpsWebhookEvent)) out.push(s as OpsWebhookEvent);
+  }
+  return out;
+}
+
+/** 解析统计窗口：24h|7d|30d，非法/缺省回退 24h（clamp）。 */
+export function parseStatsWindow(raw: string | null): { window: string; sinceIso: string } {
+  const w = raw ?? DEFAULT_STATS_WINDOW;
+  // Object.hasOwn 防原型键（__proto__/constructor）落到对象而非数值
+  const has = Object.hasOwn(STATS_WINDOW_MS, w);
+  const ms = has ? STATS_WINDOW_MS[w] : STATS_WINDOW_MS[DEFAULT_STATS_WINDOW];
+  return { window: has ? w : DEFAULT_STATS_WINDOW, sinceIso: new Date(Date.now() - ms).toISOString() };
 }
 
 // ===== 组装（composition root）：进程内单例，随数据库/工作区路径失效重建 =====

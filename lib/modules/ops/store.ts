@@ -11,16 +11,20 @@ import {
   CheckResult,
   CheckStatus,
   CreateServerInput,
+  CreateWebhookInput,
   OpsStore,
   OpsSummary,
+  OpsWebhook,
   PatchServerInput,
+  PatchWebhookInput,
   Server,
   ServerAlert,
   ServerAlertWithName,
   ServerCheck,
+  ServerStats,
   SystemClock,
 } from "../../core/ports";
-import { DEFAULT_TIMEOUT_MS } from "./constants";
+import { DEFAULT_TIMEOUT_MS, DEFAULT_WEBHOOK_EVENTS } from "./constants";
 
 const SERVER_SELECT = `
   SELECT s.*,
@@ -236,10 +240,108 @@ export class SqliteOpsStore implements OpsStore {
     return { total: servers.length, up, down, unknown, openAlerts, criticalAlerts, lastCheckedAt };
   }
 
+  // ===== Webhooks =====
+
+  listWebhooks(teamId: string): OpsWebhook[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM ops_webhooks WHERE team_id = ? ORDER BY created_at ASC`)
+      .all(teamId) as any[];
+    return rows.map(mapWebhook);
+  }
+
+  getWebhook(teamId: string, id: string): OpsWebhook | null {
+    const row = this.db
+      .prepare(`SELECT * FROM ops_webhooks WHERE team_id = ? AND id = ?`)
+      .get(teamId, id) as any;
+    return row ? mapWebhook(row) : null;
+  }
+
+  createWebhook(input: CreateWebhookInput): OpsWebhook {
+    const id = randomUUID();
+    const now = SystemClock.nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO ops_webhooks (id, team_id, name, url, secret, enabled, events, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?)`)
+      .run(
+        id,
+        input.teamId,
+        input.name,
+        input.url,
+        input.secret ?? null,
+        (input.enabled ?? true) ? 1 : 0,
+        JSON.stringify(input.events ?? DEFAULT_WEBHOOK_EVENTS),
+        now,
+        now,
+      );
+    return this.getWebhook(input.teamId, id)!;
+  }
+
+  updateWebhook(teamId: string, id: string, patch: PatchWebhookInput): OpsWebhook {
+    if (!this.getWebhook(teamId, id)) throw new DevflowError("Webhook 不存在", 404, "WEBHOOK_NOT_FOUND");
+    const sets: string[] = [];
+    const vals: unknown[] = [];
+    if (patch.name !== undefined) { sets.push("name = ?"); vals.push(patch.name); }
+    if (patch.url !== undefined) { sets.push("url = ?"); vals.push(patch.url); }
+    if (patch.secret !== undefined) { sets.push("secret = ?"); vals.push(patch.secret ?? null); }
+    if (patch.enabled !== undefined) { sets.push("enabled = ?"); vals.push(patch.enabled ? 1 : 0); }
+    if (patch.events !== undefined) { sets.push("events = ?"); vals.push(JSON.stringify(patch.events)); }
+    if (!sets.length) return this.getWebhook(teamId, id)!;
+    sets.push("updated_at = ?");
+    vals.push(SystemClock.nowIso(), teamId, id);
+    this.db
+      .prepare(`UPDATE ops_webhooks SET ${sets.join(", ")} WHERE team_id = ? AND id = ?`)
+      .run(...vals);
+    return this.getWebhook(teamId, id)!;
+  }
+
+  deleteWebhook(teamId: string, id: string): void {
+    this.db.prepare(`DELETE FROM ops_webhooks WHERE team_id = ? AND id = ?`).run(teamId, id);
+  }
+
+  listEnabledWebhooks(teamId: string): OpsWebhook[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM ops_webhooks WHERE team_id = ? AND enabled = 1 ORDER BY created_at ASC`)
+      .all(teamId) as any[];
+    return rows.map(mapWebhook);
+  }
+
+  // ===== Stats =====
+
+  serverStats(serverId: string, sinceIso: string): ServerStats {
+    const rows = this.db
+      .prepare(`SELECT status, latency_ms FROM server_checks WHERE server_id = ? AND checked_at >= ? ORDER BY checked_at ASC`)
+      .all(serverId, sinceIso) as any[];
+    const total = rows.length;
+    let up = 0;
+    let down = 0;
+    let timeout = 0;
+    const latencies: number[] = [];
+    for (const r of rows) {
+      const status = String(r.status);
+      if (status === "up") up++;
+      else if (status === "down") down++;
+      else if (status === "timeout") timeout++;
+      if (r.latency_ms != null) latencies.push(Number(r.latency_ms));
+    }
+    const uptimePct = total === 0 ? 0 : Math.round((up / total) * 10000) / 100;
+    const avgLatencyMs = latencies.length
+      ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length)
+      : null;
+    const p95LatencyMs = latencies.length ? percentile(latencies, 95) : null;
+    return { total, up, down, timeout, uptimePct, avgLatencyMs, p95LatencyMs, since: sinceIso };
+  }
+
   private getAlertById(id: string): ServerAlert | null {
     const row = this.db.prepare(`SELECT * FROM alerts WHERE id = ?`).get(id) as any;
     return row ? mapAlert(row) : null;
   }
+}
+
+function percentile(values: number[], p: number): number {
+  const arr = [...values].sort((a, b) => a - b);
+  const idx = Math.ceil((p / 100) * arr.length) - 1;
+  return Math.round(arr[Math.max(0, idx)]);
 }
 
 function mapServer(r: any): Server {
@@ -300,4 +402,18 @@ function parseJsonArray(s: unknown): string[] {
   } catch {
     return [];
   }
+}
+
+function mapWebhook(r: any): OpsWebhook {
+  return {
+    id: String(r.id),
+    teamId: String(r.team_id),
+    name: String(r.name),
+    url: String(r.url),
+    secret: r.secret ?? undefined,
+    enabled: !!r.enabled,
+    events: parseJsonArray(r.events) as OpsWebhook["events"],
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
 }

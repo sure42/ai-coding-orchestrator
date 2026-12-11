@@ -249,6 +249,63 @@ export interface OpsSummary {
   lastCheckedAt: string | null;
 }
 
+export type OpsWebhookEvent = "alert.opened" | "alert.escalated" | "alert.resolved";
+
+/** 落库的 webhook（含明文 secret，仅供服务端 dispatch 使用，永不透出 API）。 */
+export interface OpsWebhook {
+  id: string;
+  teamId: string;
+  name: string;
+  url: string;
+  secret?: string;
+  enabled: boolean;
+  events: OpsWebhookEvent[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 对外的 webhook 视图：secret 永不透出，仅 hasSecret 标记。 */
+export interface OpsWebhookView {
+  id: string;
+  teamId: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  events: OpsWebhookEvent[];
+  hasSecret: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateWebhookInput {
+  teamId: string;
+  name: string;
+  url: string;
+  secret?: string;
+  enabled?: boolean;
+  events?: OpsWebhookEvent[];
+}
+
+export interface PatchWebhookInput {
+  name?: string;
+  url?: string;
+  /** 传 null 或空串清除 secret；不传（undefined）保持不变 */
+  secret?: string | null;
+  enabled?: boolean;
+  events?: OpsWebhookEvent[];
+}
+
+export interface ServerStats {
+  total: number;
+  up: number;
+  down: number;
+  timeout: number;
+  uptimePct: number;
+  avgLatencyMs: number | null;
+  p95LatencyMs: number | null;
+  since: string;
+}
+
 export interface OpsStore {
   listServers(teamId: string): Server[];
   getServer(teamId: string, id: string): Server | null;
@@ -270,4 +327,11 @@ export interface OpsStore {
   audit(teamId: string, actor: string, action: string, targetType: string | null, targetId: string | null, detail?: string): void;
   runRetention(keepChecks: number, alertTtlDays: number): void;
   summary(teamId: string): OpsSummary;
+  listWebhooks(teamId: string): OpsWebhook[];
+  getWebhook(teamId: string, id: string): OpsWebhook | null;
+  createWebhook(input: CreateWebhookInput): OpsWebhook;
+  updateWebhook(teamId: string, id: string, patch: PatchWebhookInput): OpsWebhook;
+  deleteWebhook(teamId: string, id: string): void;
+  listEnabledWebhooks(teamId: string): OpsWebhook[];
+  serverStats(serverId: string, sinceIso: string): ServerStats;
 }

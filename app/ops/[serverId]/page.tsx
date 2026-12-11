@@ -26,6 +26,19 @@ type AlertRow = {
   status: string; message: string; openedAt: string; ackedAt?: string; resolvedAt?: string; ackBy?: string;
 };
 
+type Stats = {
+  total: number;
+  up: number;
+  down: number;
+  timeout: number;
+  uptimePct: number;
+  avgLatencyMs: number | null;
+  p95LatencyMs: number | null;
+  since: string;
+};
+
+const WINDOWS = ["24h", "7d", "30d"] as const;
+
 const PAGE = 50;
 const CHECK_LABEL: Record<string, string> = { up: "正常", down: "异常", timeout: "超时" };
 const ALERT_TYPE_LABEL: Record<string, string> = { down: "宕机", latency: "延迟" };
@@ -42,6 +55,8 @@ export default function OpsServerPage() {
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [error, setError] = useState("");
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [window, setWindow] = useState<string>("24h");
 
   const load = useCallback(async () => {
     if (!serverId) return;
@@ -64,9 +79,25 @@ export default function OpsServerPage() {
     }
   }, [serverId]);
 
+  const loadStats = useCallback(async () => {
+    if (!serverId) return;
+    try {
+      const res = await fetch(`/api/servers/${serverId}/stats?window=${window}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "统计加载失败");
+      setStats(data);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, [serverId, window]);
+
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    loadStats();
+  }, [loadStats]);
 
   async function loadMore() {
     const next = offset + PAGE;
@@ -113,6 +144,49 @@ export default function OpsServerPage() {
       />
 
       {error ? <p className="form-error banner">{error}</p> : null}
+
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <p className="panel-title">可用性概览</p>
+            <p className="panel-note">按窗口内检查记录统计</p>
+          </div>
+          <div className="ops-row-actions">
+            {WINDOWS.map((w) => (
+              <button
+                key={w}
+                type="button"
+                className={`btn btn-sm ${window === w ? "btn-primary" : "btn-ghost"}`}
+                onClick={() => setWindow(w)}
+              >
+                {w}
+              </button>
+            ))}
+          </div>
+        </div>
+        {stats ? (
+          <div className="stat-ledger">
+            <div>
+              <span className="stat-number">{stats.uptimePct}%</span>
+              <span className="stat-label">可用性（up / 总检查）</span>
+            </div>
+            <div>
+              <span className="stat-number">{stats.avgLatencyMs != null ? `${stats.avgLatencyMs}ms` : "—"}</span>
+              <span className="stat-label">平均延迟</span>
+            </div>
+            <div>
+              <span className="stat-number">{stats.p95LatencyMs != null ? `${stats.p95LatencyMs}ms` : "—"}</span>
+              <span className="stat-label">P95 延迟</span>
+            </div>
+            <div>
+              <span className="stat-number">{stats.total}</span>
+              <span className="stat-label">检查次数（up {stats.up} / down {stats.down} / 超时 {stats.timeout}）</span>
+            </div>
+          </div>
+        ) : (
+          <p className="panel-note view-loading">加载中…</p>
+        )}
+      </section>
 
       <div className="ops-grid">
         <section className="panel">

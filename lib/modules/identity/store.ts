@@ -55,6 +55,19 @@ export interface AuditInput {
   ip?: string;
 }
 
+export interface ApiTokenRecord {
+  id: string;
+  userId: string;
+  teamId: string;
+  name: string;
+  tokenHash: string;
+  prefix: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
 export class SqliteIdentityStore {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -108,6 +121,67 @@ export class SqliteIdentityStore {
 
   touchSession(id: string, lastSeenAt: string, expiresAt: string): void {
     this.db.prepare(`UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?`).run(lastSeenAt, expiresAt, id);
+  }
+
+  updateUserPassword(userId: string, passwordHash: string): void {
+    const now = SystemClock.nowIso();
+    this.db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(passwordHash, now, userId);
+  }
+
+  deleteSessionsForUser(userId: string): void {
+    this.db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+  }
+
+  // ===== API Token =====
+
+  createToken(input: {
+    userId: string;
+    teamId: string;
+    name: string;
+    tokenHash: string;
+    prefix: string;
+    expiresAt?: string | null;
+  }): ApiTokenRecord {
+    const now = SystemClock.nowIso();
+    const id = randomUUID();
+    this.db
+      .prepare(
+        `INSERT INTO api_tokens (id, user_id, team_id, name, token_hash, prefix, last_used_at, expires_at, revoked_at, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(id, input.userId, input.teamId, input.name, input.tokenHash, input.prefix, null, input.expiresAt ?? null, null, now);
+    const row = this.db.prepare(`SELECT * FROM api_tokens WHERE id = ?`).get(id) as any;
+    return mapApiToken(row);
+  }
+
+  listTokens(userId: string): ApiTokenRecord[] {
+    const rows = this.db.prepare(`SELECT * FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC`).all(userId) as any[];
+    return rows.map(mapApiToken);
+  }
+
+  findActiveTokenByHash(tokenHash: string): ApiTokenRecord | null {
+    const now = SystemClock.nowIso();
+    const row = this.db
+      .prepare(
+        `SELECT * FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .get(tokenHash, now) as any;
+    return row ? mapApiToken(row) : null;
+  }
+
+  revokeToken(userId: string, tokenId: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL`)
+      .run(SystemClock.nowIso(), tokenId, userId);
+    return Number(res.changes) > 0;
+  }
+
+  revokeAllTokensForUser(userId: string): void {
+    this.db.prepare(`UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`).run(SystemClock.nowIso(), userId);
+  }
+
+  touchToken(id: string): void {
+    this.db.prepare(`UPDATE api_tokens SET last_used_at = ? WHERE id = ?`).run(SystemClock.nowIso(), id);
   }
 
   getDefaultTeam(): TeamRecord | null {
@@ -255,6 +329,21 @@ function mapAudit(r: any): AuditRecord {
     targetId: r.target_id ?? undefined,
     detail: r.detail ?? undefined,
     ip: r.ip ?? undefined,
+    createdAt: String(r.created_at),
+  };
+}
+
+function mapApiToken(r: any): ApiTokenRecord {
+  return {
+    id: String(r.id),
+    userId: String(r.user_id),
+    teamId: String(r.team_id),
+    name: String(r.name),
+    tokenHash: String(r.token_hash),
+    prefix: String(r.prefix),
+    lastUsedAt: r.last_used_at ?? null,
+    expiresAt: r.expires_at ?? null,
+    revokedAt: r.revoked_at ?? null,
     createdAt: String(r.created_at),
   };
 }

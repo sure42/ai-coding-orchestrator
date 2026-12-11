@@ -17,3 +17,16 @@ export const DEFAULT_TIMEOUT_MS = 5000;
 export const DEFAULT_TEAM = "local";
 /** 保留清理周期（毫秒） */
 export const RETENTION_EVERY_MS = 10 * 60 * 1000;
+/** webhook 允许订阅的事件全集 */
+export const WEBHOOK_EVENTS = ["alert.opened", "alert.escalated", "alert.resolved"] as const;
+/** 新建 webhook 的缺省事件订阅 */
+export const DEFAULT_WEBHOOK_EVENTS: string[] = ["alert.opened", "alert.escalated", "alert.resolved"];
+/** webhook 投递超时（毫秒） */
+export const WEBHOOK_TIMEOUT_MS = 5000;
+/** 统计窗口（毫秒） */
+export const STATS_WINDOW_MS: Record<string, number> = {
+  "24h": 24 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+};
+export const DEFAULT_STATS_WINDOW = "24h";

@@ -1,5 +1,5 @@
 // lib/modules/identity/schema.ts
-// identity 模块的五张表 DDL 与迁移/引导。由 lib/devflow/db.ts 的 migrate() 调用；
+// identity 模块的表 DDL 与迁移/引导。由 lib/devflow/db.ts 的 migrate() 调用；
 // requirements.team_id/owner_user_id 是 flow 表的加列，本模块只负责加列与迁移赋值，不读 flow 数据。
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
@@ -49,6 +49,22 @@ export const IDENTITY_SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id);
 
+  CREATE TABLE IF NOT EXISTS api_tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    team_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    last_used_at TEXT,
+    expires_at TEXT,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id, revoked_at);
+
   CREATE TABLE IF NOT EXISTS identity_audit (
     id TEXT PRIMARY KEY,
     actor_user_id TEXT,
@@ -63,7 +79,7 @@ export const IDENTITY_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_identity_audit_time ON identity_audit(created_at);
 `;
 
-/** 建五表 + requirements 加列 + 默认团队引导（幂等）。 */
+/** 建表 + requirements 加列 + 默认团队引导（幂等）。 */
 export function migrateIdentity(db: DatabaseSync): void {
   db.exec(IDENTITY_SCHEMA_SQL);
   ensureColumns(db, "requirements", [
@@ -92,9 +108,13 @@ export function bootstrapIdentity(db: DatabaseSync, authOn: boolean): void {
 }
 
 function ensureDefaultTeam(db: DatabaseSync): void {
+  const now = SystemClock.nowIso();
+  // auth-off 本地团队：LOCAL_USER.teamId 恒为 'local'，供 ops_webhooks 等 FK 引用 teams(id)。
+  // INSERT OR IGNORE 幂等；不影响 auth=on 时按 slug='default' 注册的首个团队。
+  db.prepare(`INSERT OR IGNORE INTO teams (id, name, slug, created_at, updated_at) VALUES (?,?,?,?,?)`)
+    .run("local", "本地团队", "local", now, now);
   const existing = db.prepare(`SELECT id FROM teams WHERE slug = ?`).get(DEFAULT_TEAM_SLUG) as any;
   if (existing) return;
-  const now = SystemClock.nowIso();
   const id = randomUUID();
   db.prepare(`INSERT INTO teams (id, name, slug, created_at, updated_at) VALUES (?,?,?,?,?)`)
     .run(id, "默认团队", DEFAULT_TEAM_SLUG, now, now);

@@ -1,7 +1,7 @@
 // lib/modules/identity/auth.ts
 // 守卫 + 身份服务。守卫是纯函数（可注入 store 以在 node:test 中测试）；
 // getAuthUser/require* 经 next/headers cookies()（Next 16 async）读 devflow_session。
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
 import { getRepository } from "../../devflow/runtime";
 import { DevflowError, Requirement } from "../../devflow/types";
 import { AuthUser, getAuthMode, LOCAL_USER, TeamRole } from "./config";
@@ -15,8 +15,10 @@ import {
   isSessionExpired,
   serializeCookie,
   shouldSlideSession,
+  generateApiToken,
+  hashApiToken,
 } from "./session";
-import { MemberRecord, SqliteIdentityStore, TeamRecord } from "./store";
+import { ApiTokenRecord, MemberRecord, SqliteIdentityStore, TeamRecord } from "./store";
 
 // ===== 组装（composition root）：进程内单例，键随 repo 的 DatabaseSync 实例失效 =====
 
@@ -85,6 +87,15 @@ async function readSessionToken(): Promise<string | null> {
   return store.get(SESSION_COOKIE)?.value ?? null;
 }
 
+/** 读 Authorization: Bearer <token>；无 Bearer 头返回 null。 */
+async function readBearerToken(): Promise<string | null> {
+  const h = await headers();
+  const authorization = h.get("authorization");
+  if (!authorization) return null;
+  const m = /^Bearer\s+(.+)$/i.exec(authorization.trim());
+  return m ? m[1].trim() : null;
+}
+
 /** on 模式：按 raw token 解析会话；无/过期返回 null；disabled 403；无成员行 403。滑动过期（>1 天）回写。 */
 export async function resolveUserFromToken(store: SqliteIdentityStore, rawToken: string): Promise<AuthUser | null> {
   const now = new Date().toISOString();
@@ -115,10 +126,41 @@ export async function resolveUserFromToken(store: SqliteIdentityStore, rawToken:
   };
 }
 
+/** on 模式：按 API Token 解析身份；撤销/过期/未知 → null（401）；disabled/无成员行 → 403。回写 last_used_at。 */
+export async function resolveUserFromApiToken(store: SqliteIdentityStore, rawToken: string): Promise<AuthUser | null> {
+  const token = store.findActiveTokenByHash(hashApiToken(rawToken));
+  if (!token) return null;
+  const user = store.getUserById(token.userId);
+  if (!user) return null;
+  if (user.status === "disabled") {
+    throw new DevflowError("账号已停用", 403, "USER_DISABLED");
+  }
+  const member = store.getUserMembership(user.id);
+  if (!member) {
+    throw new DevflowError("尚未加入任何团队", 403, "NOT_IN_TEAM");
+  }
+  // 节流：last_used_at 仅在缺失或超过 60 秒时回写，避免每次请求都写库。
+  if (!token.lastUsedAt || Date.now() - new Date(token.lastUsedAt).getTime() > 60_000) {
+    store.touchToken(token.id);
+  }
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.displayName,
+    teamId: member.teamId,
+    role: member.role,
+  };
+}
+
 // ===== 守卫 =====
 
 export async function getAuthUser(): Promise<AuthUser | null> {
   if (getAuthMode() === "off") return LOCAL_USER;
+  const bearer = await readBearerToken();
+  if (bearer !== null) {
+    // Authorization 头存在时以 Bearer 为准；非法/撤销/过期一律 401，不回落 Cookie。
+    return resolveUserFromApiToken(await getStore(), bearer);
+  }
   const token = await readSessionToken();
   if (!token) return null;
   return resolveUserFromToken(await getStore(), token);
@@ -303,19 +345,133 @@ export async function updateMemberRole(
   return { member: s.getMembership(teamId, userId)! };
 }
 
-export async function removeMember(teamId: string, userId: string): Promise<{ ok: true }> {
-  const { store: s, user: actor } = await requireTeamAdmin(teamId);
+/** 移除成员核心逻辑（可注入 actor/store 测试）：除成员行外，一并删除会话并撤销 API Token，
+ *  避免成员被重新加入后旧会话/旧 Token 死而复生。 */
+export async function removeMemberAs(
+  actor: AuthUser,
+  teamId: string,
+  userId: string,
+  store?: SqliteIdentityStore,
+): Promise<{ ok: true }> {
+  if (actor.role !== "admin" && actor.role !== "owner") throw new DevflowError("权限不足", 403, "FORBIDDEN");
+  if (teamId !== actor.teamId) throw new DevflowError("团队不存在", 404, "TEAM_NOT_FOUND");
+  const s = store ?? (await getStore());
+  if (!s.getTeamById(teamId)) throw new DevflowError("团队不存在", 404, "TEAM_NOT_FOUND");
   const target = s.getMembership(teamId, userId);
   if (!target) throw new DevflowError("成员不存在", 404, "USER_NOT_FOUND");
   assertMemberRemoval(actor, target, s.countAdmins(teamId));
   s.removeMember(teamId, userId);
+  s.deleteSessionsForUser(userId);
+  s.revokeAllTokensForUser(userId);
   s.audit({ actorUserId: actor.id, actorUsername: actor.username, action: "team.member.remove", targetType: "user", targetId: userId });
   return { ok: true };
+}
+
+export async function removeMember(teamId: string, userId: string): Promise<{ ok: true }> {
+  const { store: s, user: actor } = await requireTeamAdmin(teamId);
+  return removeMemberAs(actor, teamId, userId, s);
 }
 
 export async function listRecentAudit(limit = 30): Promise<{ audit: import("./store").AuditRecord[] }> {
   await requireRole("owner", "admin");
   return { audit: (await getStore()).listAudit(limit) };
+}
+
+// ===== API Token 服务 =====
+
+export interface ApiTokenView {
+  id: string;
+  name: string;
+  prefix: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+}
+
+function tokenView(t: ApiTokenRecord): ApiTokenView {
+  return {
+    id: t.id,
+    name: t.name,
+    prefix: t.prefix,
+    createdAt: t.createdAt,
+    lastUsedAt: t.lastUsedAt,
+    expiresAt: t.expiresAt,
+    revokedAt: t.revokedAt,
+  };
+}
+
+function assertAuthOn(): void {
+  if (getAuthMode() === "off") throw new DevflowError("身份认证未启用", 409, "AUTH_DISABLED");
+}
+
+export async function createApiToken(
+  user: AuthUser,
+  input: { name?: string; expiresInDays?: number },
+  store?: SqliteIdentityStore,
+): Promise<{ rawToken: string; tokenInfo: ApiTokenView }> {
+  assertAuthOn();
+  const s = store ?? (await getStore());
+  const name = (input.name ?? "").trim();
+  if (!name || name.length > 80) throw new DevflowError("名称需 1-80 字符", 400, "INVALID_TOKEN_NAME");
+  let expiresAt: string | null = null;
+  if (input.expiresInDays !== undefined && input.expiresInDays !== null) {
+    const days = input.expiresInDays;
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      throw new DevflowError("有效期需为 1-365 的整数天数", 400, "INVALID_TOKEN_EXPIRES");
+    }
+    expiresAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+  }
+  const { rawToken, tokenHash, prefix } = generateApiToken();
+  const record = s.createToken({ userId: user.id, teamId: user.teamId, name, tokenHash, prefix, expiresAt });
+  s.audit({ actorUserId: user.id, actorUsername: user.username, action: "api_token.create", targetType: "api_token", targetId: record.id, detail: name });
+  return { rawToken, tokenInfo: tokenView(record) };
+}
+
+export async function listApiTokens(user: AuthUser, store?: SqliteIdentityStore): Promise<ApiTokenView[]> {
+  assertAuthOn();
+  const s = store ?? (await getStore());
+  return s.listTokens(user.id).map(tokenView);
+}
+
+export async function revokeApiToken(user: AuthUser, tokenId: string, store?: SqliteIdentityStore): Promise<{ ok: true }> {
+  assertAuthOn();
+  const s = store ?? (await getStore());
+  const owned = s.listTokens(user.id).find((t) => t.id === tokenId);
+  if (!owned) throw new DevflowError("Token 不存在", 404, "TOKEN_NOT_FOUND");
+  s.revokeToken(user.id, tokenId);
+  s.audit({ actorUserId: user.id, actorUsername: user.username, action: "api_token.revoke", targetType: "api_token", targetId: tokenId, detail: owned.name });
+  return { ok: true };
+}
+
+// ===== 管理员重置密码 =====
+
+export async function resetMemberPassword(
+  actor: AuthUser,
+  teamId: string,
+  userId: string,
+  input: { password?: string },
+  store?: SqliteIdentityStore,
+): Promise<{ ok: true }> {
+  assertAuthOn();
+  if (actor.role !== "admin" && actor.role !== "owner") throw new DevflowError("权限不足", 403, "FORBIDDEN");
+  if (teamId !== actor.teamId) throw new DevflowError("团队不存在", 404, "TEAM_NOT_FOUND");
+  const s = store ?? (await getStore());
+  const target = s.getMembership(teamId, userId);
+  if (!target) throw new DevflowError("成员不存在", 404, "USER_NOT_FOUND");
+  if (actor.role === "admin") {
+    if (target.role === "owner") throw new DevflowError("admin 不可重置 owner 的密码", 409, "OWNER_IMMUTABLE");
+    if (target.role === "admin") throw new DevflowError("admin 不可重置 admin 的密码", 409, "ADMIN_IMMUTABLE");
+  } else if (target.userId === actor.id) {
+    throw new DevflowError("owner 不可重置自己的密码", 409, "OWNER_IMMUTABLE");
+  }
+  const password = input.password ?? "";
+  if (password.length < 8) throw new DevflowError("密码至少 8 位", 400, "PASSWORD_TOO_SHORT");
+  s.updateUserPassword(userId, hashPassword(password));
+  s.deleteSessionsForUser(userId);
+  s.revokeAllTokensForUser(userId);
+  s.audit({ actorUserId: actor.id, actorUsername: actor.username, action: "member.password_reset", targetType: "user", targetId: userId });
+  return { ok: true };
 }
 
 export { serializeCookie, clearCookie };

@@ -20,15 +20,21 @@ export default function TeamPage() {
   const [role, setRole] = useState("member");
   const [password, setPassword] = useState("");
   const [adding, setAdding] = useState(false);
+  const [meId, setMeId] = useState("");
 
   const load = useCallback(async () => {
     try {
-      const [t, a] = await Promise.all([fetch("/api/teams"), fetch("/api/teams/audit")]);
+      const [t, a, m] = await Promise.all([
+        fetch("/api/teams"),
+        fetch("/api/teams/audit"),
+        fetch("/api/auth/me"),
+      ]);
       const td = await t.json();
       if (!t.ok) throw new Error(td.error ?? "读取团队失败");
       setData(td);
       if (a.ok) setAudit((await a.json()).audit ?? []);
       else setAudit([]);
+      if (m.ok) setMeId((await m.json()).user?.id ?? "");
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -88,6 +94,28 @@ export default function TeamPage() {
     if (!res.ok) return setError(d.error ?? "移除失败");
     setNotice(`已移除成员 ${m.username}`);
     load();
+  }
+
+  function canResetPassword(m: Member): boolean {
+    if (!data || !meId) return false;
+    if (data.role === "owner") return m.userId !== meId;
+    if (data.role === "admin") return m.role === "member" || m.role === "viewer";
+    return false;
+  }
+
+  async function resetPassword(m: Member) {
+    const next = window.prompt(`为 ${m.username} 设置新密码（至少 8 位）：`);
+    if (!next) return;
+    setError("");
+    setNotice("");
+    const res = await fetch(`/api/teams/${data!.team!.id}/members/${m.userId}/password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: next }),
+    });
+    const d = await res.json();
+    if (!res.ok) return setError(d.error ?? "重置失败");
+    setNotice(`已重置 ${m.username} 的密码`);
   }
 
   return (
@@ -159,7 +187,12 @@ export default function TeamPage() {
                       <RoleBadge role={m.role} />
                     </span>
                     <span className="member-time">{formatDateTime(m.createdAt)}</span>
-                    <span>
+                    <span className="member-actions">
+                      {canResetPassword(m) ? (
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => resetPassword(m)}>
+                          重置密码
+                        </button>
+                      ) : null}
                       {canManage && m.role !== "owner" ? (
                         <>
                           <select
